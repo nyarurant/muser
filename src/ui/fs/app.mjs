@@ -11,12 +11,15 @@
 import {Screen} from './screen.mjs';
 import {History} from './history.mjs';
 import {attachInput} from './input.mjs';
-import {highlight, rowRange, selectedText} from './select.mjs';
+import {clickRange, highlight, rowRange, selectedText} from './select.mjs';
 import {createRequire} from 'node:module';
 const {copyText} = createRequire(import.meta.url)('../../clipboard.js');
 const {t} = createRequire(import.meta.url)('../../i18n.js');
+const {switchValue: settingsSwitch} = createRequire(import.meta.url)('../../settings.js');
 import {truncateEnd, width as cellWidth, strip as stripAnsi, c as colors} from './draw/primitives.mjs';
 import {HINTS, findCols, underlineCols, promptBorderButtons, jumpLabel, footerTargets, runButton} from './buttons.mjs';
+import {menuHits} from './draw/live/menu.mjs';
+import {panelHits} from '../panel.mjs';
 
 import fs from 'node:fs';
 
@@ -28,15 +31,15 @@ function trace(line) { traceLines.push(Math.round(performance.now()) + 'ms ' + l
 // ctrl: the Controller. renderEntry(e, W): an array of lines. renderLive(s, W):
 // {lines, caret}. dim(text): the faint style. Returns {unmount(), screen,
 // history} — the shape run() needs.
-export function runFullscreen({ctrl, renderEntry, renderLive, dim = s => s, labels = {}, out = process.stdout, stdin = process.stdin}) {
+export function runFullscreen({ctrl, renderEntry, renderLive, dim = s => s, labels = {}, out = process.stdout, stdin = process.stdin, copy = copyText}) {
   const screen = new Screen(out), history = new History(renderEntry);
-  let scheduled = null, scheduledAt = 0, scheduledWhy = '', ticker = null, unmounted = false, last = {W: 0, H: 0, entries: []};
+  let scheduled = null, scheduledAt = 0, scheduledWhy = '', ticker = null, tickerMs = 0, unmounted = false, last = {W: 0, H: 0, entries: []};
   // The mouse selection: anchor and head as {ref: {idx, off}, col} (conversation terms, so it
   // survives scrolling); pointer is where the dragging mouse is, resolved to a head each frame.
   let sel = null, lastRefs = [], edgeTimer = null, lastSid, bannerRow = -1;
   // Clickable buttons of the last frame ({y, x0, x1, id}, see buttons.mjs) and the one a
   // left press landed on (a click runs it when the release lands on the same button).
-  let regions = [], pressed = null;
+  let regions = [], pressed = null, lastLive = {top: 0, lines: []}, lastClick = null;
   const hitAt = (x, y) => regions.find(r => r.y === y && x >= r.x0 && x < r.x1) || null;
   // MUSER_FS_TRACE=<file>: where the time goes, from this process's start — each frame's parts,
   // keys, resizes, and any stretch the event loop was blocked (startup work, a heavy turn).
@@ -63,10 +66,10 @@ export function runFullscreen({ctrl, renderEntry, renderLive, dim = s => s, labe
     // off screen (master-debug #9). A controller without a session id (demo)
     // never triggers it.
     const sid = ctrl.agent?.session?.id;
-    if (sid !== undefined) { if (lastSid !== undefined && sid !== lastSid) history.reset(); lastSid = sid; }
+    if (sid !== undefined) { if (lastSid !== undefined && sid !== lastSid) { history.reset(); pressed = null; lastClick = null; clearSelection(); } lastSid = sid; }
     let liveRes = renderLive(s, W);
     const liveCaret = Array.isArray(liveRes) ? null : liveRes.caret || null;
-    let live = Array.isArray(liveRes) ? liveRes : liveRes.lines;
+    let live = sel?.dragging && sel.live ? sel.live.lines.slice() : Array.isArray(liveRes) ? liveRes : liveRes.lines.slice();
     const t1 = performance.now();
     // The frame gives its rows to the live area first and to the history
     // second (wave 7): when the two do not fit, history lines are what give
@@ -84,37 +87,37 @@ export function runFullscreen({ctrl, renderEntry, renderLive, dim = s => s, labe
     let cut = 0;
     if (live.length > avail) {
       cut = live.length - avail;
-      const caretRow = liveCaret && !s.approval && !s.question && !s.menu ? liveCaret.row : null;
+      const caretRow = liveCaret && !s.approval && !s.question && !s.menu && !s.panel ? liveCaret.row : null;
       if (caretRow != null && caretRow < cut) cut = Math.max(0, caretRow - avail + (avail > 1 ? 2 : 1));
       live = live.slice(cut, cut + avail);
     }
     const H = tiny || live.length >= avail ? 0 : R - live.length;
     const {lines: hist, refs, unseen} = history.view(s.entries, W, H);
     const t2 = performance.now();
+    // The scroll banner replaces the last history row. Keep its covered line
+    // out of both drag previews and releases: nearestRef uses the visible row above.
+    bannerRow = !history.follow && H > 0 ? H - 1 : -1;
+    if (bannerRow >= 0) refs[bannerRow] = null;
     last = {W, H, entries: s.entries}; lastRefs = refs;
     if (sel?.dragging) resolveHead(refs, H);
-    if (sel) for (let r = 0; r < H; r++) { const range = rowRange(sel, refs[r]); if (range) hist[r] = highlight(hist[r], range[0], range[1]); }
-    bannerRow = -1;
+    if (sel && !sel.live) for (let r = 0; r < H; r++) { const range = rowRange(sel, refs[r]); if (range) hist[r] = highlight(hist[r], range[0], range[1]); }
     const nextRegions = [];
-    if (!history.follow && H > 0) {
+    if (bannerRow >= 0) {
       const label = unseen ? (labels.unseen || '↓ new output: {n} · PgDn / Ctrl+End').replace('{n}', unseen) : (labels.scrolled || '↑ scrolled · PgDn / Ctrl+End to the bottom');
       // The band carries a [↓ 最新へ] button when it fits (jump to the newest output).
       const head = '── ' + label + ' ', jump = jumpLabel();
-      if (!tiny && cellWidth(head) + cellWidth(jump) + 3 <= W) {
+      const headW = cellWidth(head), jumpW = cellWidth(jump);
+      if (!tiny && headW + jumpW + 3 <= W) {
         hist[H - 1] = dim(head) + colors.accent(jump) + dim(' ──');
-        nextRegions.push({y: H - 1, x0: cellWidth(head), x1: cellWidth(head) + cellWidth(jump), id: 'bottom'});
+        nextRegions.push({y: H - 1, x0: headW, x1: headW + jumpW, id: 'bottom'});
       } else hist[H - 1] = dim('── ' + label + ' ──');
-      // The banner REPLACES the history row at H - 1, but refs[H - 1] still names the
-      // covered line: a selection started there would copy a line that is not on the
-      // screen. The mouse handler refuses that row as an anchor (see bannerRow).
-      bannerRow = H - 1;
     }
     // The IME composes at the terminal cursor: it goes to the caret of the prompt box.
     // The draw returns the caret with the lines (row in live-area coordinates,
     // so the cut from the top is subtracted). The window above is chosen so
     // the caret row is inside it; the bounds check here is the last guard.
     let cursor = null;
-    if (liveCaret && !s.approval && !s.question && !s.menu && liveCaret.row >= cut && liveCaret.row < cut + live.length) {
+    if (liveCaret && !s.approval && !s.question && !s.menu && !s.panel && liveCaret.row >= cut && liveCaret.row < cut + live.length) {
       const y = (tiny ? 1 : 0) + H + liveCaret.row - cut;
       if (y < R) cursor = {x: liveCaret.col, y};
     }
@@ -132,7 +135,27 @@ export function runFullscreen({ctrl, renderEntry, renderLive, dim = s => s, labe
       }
       // The prompt box's bottom border (the first border row under the caret) and the
       // footer's mode / account / usage labels (the last two live rows).
-      const promptShown = !s.approval && !s.question && !s.menu;
+      // An open menu's rows (draw/live/menu.mjs menuHits): a click on a genre heading opens or
+      // closes it, a click on an option picks it — the whole row, between the box borders.
+      if (s.menu && !s.approval && !s.question) {
+        // Narrow menus put descriptions on separate, often identical lines.
+        for (const hit of menuHits()) {
+          const i = hit.liveRow - cut;
+          if (i < 0 || i >= live.length || stripAnsi(live[i]) !== hit.plain) continue;
+          nextRegions.push({y: H + i, x0: 1, x1: Math.max(2, cellWidth(hit.plain) - 1), id: hit.kind === 'group' ? 'menu-group:' + hit.group : 'menu-opt:' + hit.i});
+        }
+      }
+      // An open panel's selectable rows (src/ui/panel.mjs panelHits): a click selects the row
+      // and runs its action.
+      if (s.panel && !s.menu && !s.approval && !s.question && !s.limitInput) {
+        const byPlain = new Map(panelHits().map(h => [h.plain, h]));
+        for (let i = 0; i < live.length; i++) {
+          const hit = byPlain.get(stripAnsi(live[i]));
+          if (!hit) continue;
+          nextRegions.push({y: H + i, x0: 1, x1: Math.max(2, cellWidth(stripAnsi(live[i])) - 1), id: 'panel-row:' + hit.row});
+        }
+      }
+      const promptShown = !s.approval && !s.question && !s.menu && !s.panel;
       const caretAt = liveCaret ? liveCaret.row - cut : -1;
       if (promptShown && caretAt >= 0) {
         for (let i = caretAt; i < live.length; i++) {
@@ -160,15 +183,31 @@ export function runFullscreen({ctrl, renderEntry, renderLive, dim = s => s, labe
     }
     regions = nextRegions;
     const frameLines = tiny ? [dim(truncateEnd(labels.tooSmall || t('端末が小さすぎます。広げてください'), W)), ...live] : [...hist, ...live];
+    const liveTop = tiny ? 1 : H;
+    lastLive = {top: liveTop, lines: frameLines.slice(liveTop, R)};
+    if (sel?.live) {
+      const {top, lines} = sel.live;
+      for (let i = 0; i < lines.length && top + i < R; i++) {
+        const row = top + i;
+        if (sel.dragging || (row >= liveTop && frameLines[row] === lines[i])) {
+          const range = rowRange(sel, {idx: 0, off: i});
+          if (sel.dragging || range) frameLines[row] = range ? highlight(lines[i], ...range) : lines[i];
+        }
+      }
+      if (sel.dragging) cursor = null;
+    }
     screen.draw(frameLines.slice(0, R), cursor);
     // The events ring keeps this frame's cost and size (coalesced there;
     // src/ui/event-ring.js). Shapes only — no line of what was drawn.
     try { ctrl.eventRing?.recordRender({ms: performance.now() - t0, columns: screen.columns, rows: R, entries: s.entries.length}); } catch {}
     if (TRACE) trace('frame ' + screen.stats.frames + ' why=' + (why || '-') + ' wait=' + waited.toFixed(1) + ' live=' + (t1 - t0).toFixed(1) + ' hist=' + (t2 - t1).toFixed(1) + '(+' + (history.rendered - laidOut0) + ' laid out) draw=' + (performance.now() - t2).toFixed(1) + ' bytes=' + (screen.stats.bytes - bytes0) + ' size=' + screen.columns + 'x' + R + ' entries=' + s.entries.length);
-    // Spinners and elapsed times move while something runs.
+    // Spinners and elapsed times move while something runs. When reduced-motion
+    // is active only the 1s elapsed counter moves, so tick at 1000ms instead of 120ms.
     const moving = s.busy || s.running || s.bangRunning || (s.agents || []).some(a => a.state === 'working');
-    if (moving && !ticker) ticker = setInterval(schedule, 120);
-    else if (!moving && ticker) { clearInterval(ticker); ticker = null; }
+    if (moving) {
+      const wantMs = settingsSwitch('motion') ? 120 : 1000;
+      if (!ticker || tickerMs !== wantMs) { clearInterval(ticker); ticker = setInterval(schedule, wantMs); tickerMs = wantMs; }
+    } else if (ticker) { clearInterval(ticker); ticker = null; tickerMs = 0; }
   }
   // A frame goes out on the next turn of the event loop (setImmediate), so a burst of state
   // changes in one tick still makes one frame. It used to be setTimeout(8), which Windows
@@ -199,27 +238,34 @@ export function runFullscreen({ctrl, renderEntry, renderLive, dim = s => s, labe
   // the row the pointer is over (nearest ref when it sits on a padding row),
   // the pointer's own column.
   const resolveHead = (refs, H) => {
-    if (!sel?.dragging || !sel.pointer || H <= 0) return;
+    if (!sel?.dragging || !sel.pointer) return;
+    if (sel.live) {
+      const off = Math.max(0, Math.min(sel.live.lines.length - 1, sel.pointer.y - sel.live.top));
+      sel.head = {ref: {idx: 0, off}, col: Math.max(0, sel.pointer.x)};
+      return;
+    }
+    if (H <= 0) return;
     const y = Math.max(0, Math.min(H - 1, sel.pointer.y));
     const ref = nearestRef(refs, y, H);
     if (ref) sel.head = {ref, col: Math.max(0, sel.pointer.x)};
   };
   const copySelection = () => {
     if (!sel) return;
-    const text = selectedText(sel, history.linesBetween(last.entries, last.W, sel.anchor.ref, sel.head.ref));
-    if (!text) return;
-    copyText(text).then(ok => { try { ctrl.flash?.(ok ? (labels.copied || 'Copied ({n})').replace('{n}', [...text].length) : (labels.copyFailed || 'Could not copy')); } catch {} });
+    const rows = sel.live
+      ? sel.live.lines.map((line, off) => ({ref: {idx: 0, off}, line})).filter(row => rowRange(sel, row.ref))
+      : history.linesBetween(last.entries, last.W, sel.anchor.ref, sel.head.ref);
+    const text = selectedText(sel, rows);
+    if (!text) return false;
+    copy(text).then(ok => { try { ctrl.flash?.(ok ? (labels.copied || 'Copied ({n})').replace('{n}', [...text].length) : (labels.copyFailed || 'Could not copy')); } catch {} });
+    return true;
   };
   const clearSelection = () => { if (!sel) return false; sel = null; clearInterval(edgeTimer); edgeTimer = null; schedule('select'); return true; };
   // While the drag rests on the top or bottom row of the history, keep scrolling that way.
-  // Only a pointer ON those rows counts: below the history is the live area, and a pointer
-  // resting there (y past the last history row) used to read as "bottom edge" forever, so
-  // the view kept scrolling down while the user was simply holding the pointer over the
-  // composer. The edge is the history's own first / last row, nothing past it.
+  // A history drag can keep scrolling when it crosses into live rows.
   const edgeScroll = () => {
     clearInterval(edgeTimer); edgeTimer = null;
-    if (!sel?.dragging || !sel.pointer || last.H <= 0) return;
-    const dir = sel.pointer.y <= 0 ? -1 : sel.pointer.y === last.H - 1 ? 1 : 0;
+    if (!sel?.dragging || sel.live || !sel.pointer || last.H <= 0) return;
+    const dir = sel.pointer.y <= 0 ? -1 : sel.pointer.y >= last.H - 1 ? 1 : 0;
     if (!dir) return;
     scroll(dir);
     edgeTimer = setInterval(() => { if (!sel?.dragging) { clearInterval(edgeTimer); edgeTimer = null; return; } scroll(dir); }, 50);
@@ -243,58 +289,70 @@ export function runFullscreen({ctrl, renderEntry, renderLive, dim = s => s, labe
       // the screens that take no paste). The guards mirror Controller.mouseInput, so a
       // right click over an approval / menu / limit input / question list does not even
       // start a clipboard read. A right click never starts or moves a selection.
-      // A left click on a button (buttons.mjs) runs it: the press marks the button, the
-      // release on the same button runs it. A press on a button starts no selection.
-      if (button === 'left' && kind === 'down') { pressed = hitAt(x, y); if (pressed) { clearSelection(); return; } }
-      if (button === 'left' && pressed) {
-        if (kind === 'up') {
-          const hit = hitAt(x, y), id = pressed.id; pressed = null;
-          if (hit && hit.id === id) {
-            try { runButton(id, ctrl, {scrollToBottom: () => { history.toBottom(); schedule('button'); }}); } catch {}
-            schedule('button');
-          }
-        }
-        return;
-      }
       if (button === 'right') {
         if (kind === 'up') {
           const s = ctrl.get();
-          if (!s.approval && !s.menu && !s.limitInput && !(s.question && s.question.mode === 'list')) {
+          if (!s.approval && !s.menu && !s.limitInput && !s.panel && !(s.question && s.question.mode === 'list')) {
             try { const p = ctrl.pasteFromClipboard?.(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch {}
           }
         }
         return;
       }
       if (kind === 'down') {
-        // The scrolled banner row shows no history line (frame() covered it), so no
-        // selection starts there; a drag from the top padding rows starts at the
-        // nearest real line instead (nearestRef, the head's rescue applied to the anchor).
-        const ref = y !== bannerRow && y < last.H ? nearestRef(lastRefs, y, last.H) : null;
-        sel = ref ? {anchor: {ref, col: x}, head: {ref, col: x}, pointer: {x, y}, dragging: true, moved: false} : null;
-        clearInterval(edgeTimer); edgeTimer = null;
+        clearSelection();
+        const hit = hitAt(x, y);
+        const live = y >= lastLive.top && y < lastLive.top + lastLive.lines.length ? lastLive : null;
+        const ref = live ? {idx: 0, off: y - live.top}
+          : y !== bannerRow && y < last.H ? nearestRef(lastRefs, y, last.H) : null;
+        pressed = {x, y, hit, live, ref};
+        if (ref && !live && !hit) sel = {anchor: {ref, col: x}, head: {ref, col: x}, pointer: {x, y}, dragging: true, moved: false};
         return schedule('select');
       }
-      if (!sel?.dragging) return;
-      if (kind === 'drag') { sel.pointer = {x, y}; sel.moved = true; edgeScroll(); return schedule('select'); }
-      // up: a click without a drag selects nothing; a drag copies at once. The
-      // head is resolved from THIS event's own coordinates first (master-debug
-      // #6): it used to keep whatever the last frame had resolved — a frame is
-      // at least 16 ms old, and a terminal that sends no final drag event left
-      // the head a whole drag behind — so a fast drag copied a stale end.
-      sel.pointer = {x, y}; resolveHead(lastRefs, last.H);
-      sel.dragging = false; clearInterval(edgeTimer); edgeTimer = null;
-      if (!sel.moved) { sel = null; return schedule('select'); }
-      copySelection(); schedule('select');
+      if (!pressed) return;
+      const p = pressed;
+      const distance = Math.abs(x - p.x) + Math.abs(y - p.y);
+      if (!sel && p.ref && (y !== p.y || distance >= (p.hit ? 2 : 1))) {
+        sel = {anchor: {ref: p.ref, col: p.x}, head: {ref: p.ref, col: p.x}, live: p.live, pointer: {x, y}, dragging: true, moved: true};
+      }
+      if (kind === 'drag') {
+        if (sel?.dragging && distance) { sel.pointer = {x, y}; sel.moved = true; edgeScroll(); schedule('select'); }
+        return;
+      }
+      pressed = null;
+      if (sel?.dragging) {
+        sel.pointer = {x, y}; resolveHead(lastRefs, last.H);
+        sel.dragging = false; clearInterval(edgeTimer); edgeTimer = null;
+        if (sel.moved || distance) { lastClick = null; copySelection(); return schedule('select'); }
+        sel = null;
+      }
+      if (!p.hit && p.ref && distance === 0) {
+        const line = p.live ? p.live.lines[p.ref.off] : history.linesBetween(last.entries, last.W, p.ref, p.ref)[0]?.line;
+        const now = performance.now();
+        const count = lastClick?.x === x && lastClick.y === y && lastClick.line === line && now - lastClick.time < 420 ? lastClick.count + 1 : 1;
+        lastClick = count === 3 ? null : {x, y, line, time: now, count};
+        const range = count > 1 && line != null ? clickRange(line, x, count === 3) : null;
+        if (range) {
+          sel = {anchor: {ref: p.ref, col: range[0]}, head: {ref: p.ref, col: range[1]}, live: p.live, dragging: false};
+          copySelection();
+        }
+      } else lastClick = null;
+      if (p.hit && distance < 2 && y === p.y && hitAt(x, y)?.id === p.hit.id) {
+        try { runButton(p.hit.id, ctrl, {scrollToBottom: () => { history.toBottom(); schedule('button'); }}); } catch {}
+      }
+      schedule('select');
     },
     key(input, key) {
-      // A finished selection is cleared by any key, and the key is then handled
-      // normally (master-debug #7): the copy already happened at mouse-up, so
-      // swallowing the first Esc / Ctrl+C after a drag only ate the user's
-      // cancel / interrupt and made them press it twice.
+      // Idle Ctrl+C recopies selected text, but active turns always get their interrupt.
+      const state = ctrl.get();
+      lastClick = null;
+      if (sel && !sel.dragging && key.ctrl && input.toLowerCase() === 'c' && !state.busy && !state.running && !state.bangRunning && copySelection()) return;
       if (sel && !sel.dragging) clearSelection();
       if (TRACE) trace('key ' + JSON.stringify(input.length > 8 ? input.slice(0, 8) + '…' : input) + Object.entries(key).filter(([, v]) => v === true).map(([k]) => ' ' + k).join(''));
-      if (key.pageUp) return scroll(-page());
-      if (key.pageDown) return scroll(page());
+      if (key.pageUp || key.pageDown) {
+        // Both Controllers page the panel themselves when it owns the keys.
+        if (state.panel && !state.approval && !state.question && !state.menu && !state.limitInput && !state.reasonFor) return ctrl.key(input, key);
+        return scroll(key.pageUp ? -page() : page());
+      }
       if (key.ctrl && key.end) { history.toBottom(); return schedule(); }
       if (key.ctrl && key.home) { history.toTop(last.entries); return schedule(); }
       // Writing or sending goes back to the newest output, as a chat does.
@@ -310,6 +368,8 @@ export function runFullscreen({ctrl, renderEntry, renderLive, dim = s => s, labe
       // the wheel steps it, through the same key path the ↑↓ arrows take (the
       // Controller moves the highlight and re-renders).
       const s = ctrl.get();
+      // Over an open menu the wheel moves its selection, as ↑↓ do.
+      if ((s.menu || (s.panel && !s.limitInput)) && !s.approval && !s.question) { ctrl.key('', lines < 0 ? {upArrow: true} : {downArrow: true}); return; }
       if (s.approval || s.menu || s.question) return;
       if (completionOpen(s)) { ctrl.key('', lines < 0 ? {upArrow: true} : {downArrow: true}); return; }
       scroll(lines);
@@ -324,7 +384,7 @@ export function runFullscreen({ctrl, renderEntry, renderLive, dim = s => s, labe
   // differently, so the same coordinates name different text — keeping the selection
   // across the resize highlighted, and on release copied, a range the user never
   // picked. clearSelection also stops an in-flight edge scroll.
-  const onResize = () => { if (TRACE) trace('resize ' + screen.columns + 'x' + screen.rows); clearSelection(); screen.invalidate(); schedule('resize'); };
+  const onResize = () => { if (TRACE) trace('resize ' + screen.columns + 'x' + screen.rows); pressed = null; lastClick = null; clearSelection(); screen.invalidate(); schedule('resize'); };
 
   out.on('resize', onResize);
   const unsubscribe = ctrl.subscribe(schedule);

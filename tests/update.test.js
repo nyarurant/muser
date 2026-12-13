@@ -122,5 +122,5 @@ test('/update says "up to date" or "could not check" instead of running npm for 
   // Wave 12: the completion guidance names this folder's previous conversation
   // and its ID (the FakeAgent session id is 'x'; this window has no onReload,
   // so it takes the resident-Server wording with `muser resume`).
-  assert.match(last(), /このフォルダーの直前の会話/); assert.match(last(), /muser resume x/);
+  assert.match(last(), /このフォルダーの直前の会話/); assert.match(last(), /ID: x/); assert.match(last(), /\/resume/);
 });

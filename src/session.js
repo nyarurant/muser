@@ -17,6 +17,10 @@ function asPins(v) { return v && typeof v === 'object' && !Array.isArray(v) ? v 
 // muse.ai suspends an idle VM; the gateway then answers 502 until something wakes it.
 // The page does it with POST /api/hatch/vm/wake {vm_id, retry_count}; do the same and wait
 // for RUNNING (UPDATING is waited out without a wake). True when the VM came up.
+// UNKNOWN is woken too: on 2026-12-04 a sleeping VM reported UNKNOWN (every connect 502),
+// muser gave up without a wake, and one wake request brought the gateway back while the
+// state still read UNKNOWN. So after waking an UNKNOWN VM, true at the end of the wait:
+// the state cannot say it came up, and the caller connects once more to find out.
 const WAKE_WAIT_MS = 60000, WAKE_POLL_MS = 3000;
 async function wakeVm(web, {waitMs = WAKE_WAIT_MS, pollMs = WAKE_POLL_MS, sleep = ms => new Promise(r => setTimeout(r, ms))} = {}) {
   if (!web || typeof web.fetchJson !== 'function') return false;
@@ -24,7 +28,8 @@ async function wakeVm(web, {waitMs = WAKE_WAIT_MS, pollMs = WAKE_POLL_MS, sleep 
   let s = await read();
   if (!s || !s.vm_id) return false;
   if (s.vm_state === 'RUNNING') return true;
-  if (s.vm_state === 'SUSPENDED') {
+  const unknown = s.vm_state === 'UNKNOWN';
+  if (s.vm_state === 'SUSPENDED' || unknown) {
     if (typeof web.postJson !== 'function') return false;
     try { await web.postJson('/api/hatch/vm/wake', {vm_id: s.vm_id, retry_count: 0}); } catch { return false; }
   } else if (s.vm_state !== 'UPDATING') return false;
@@ -33,7 +38,7 @@ async function wakeVm(web, {waitMs = WAKE_WAIT_MS, pollMs = WAKE_POLL_MS, sleep 
     s = await read();
     if (s && s.vm_state === 'RUNNING') return true;
   }
-  return false;
+  return unknown && (!s || s.vm_state === 'UNKNOWN');
 }
 
 // The client, not yet connected: the TUI is drawn first and connects behind it.

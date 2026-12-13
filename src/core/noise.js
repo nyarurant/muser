@@ -140,41 +140,48 @@ class Transport {
   reset(id) { return this.encode(0,cat(uint(1,id),bytes(5,cat(uint(1,1),str(2,'Cancelled'))))); }
   decode(data) {
     const f=fields(this.rx.decrypt(EMPTY,data)); const id=first(f,1,0n).toString(), index=Number(first(f,2,0n)), count=Number(first(f,3,1n)), payload=first(f,4,EMPTY);
-    const now=Date.now(); this.sweepChunks(now);
+    if(this.chunks.size) this.sweepChunks(Date.now());
     if(count<1||count>256||index<0||index>=count||payload.length>65489) throw new Error('Invalid Muse frame');
-    let record=this.chunks.get(id);
-    if(!record) {
-      // Audit #136: the table used to be capped at 16 with a throw, so 17
-      // concurrent multi-chunk responses — each legal, and the client allows
-      // 64 pendings — killed the whole connection. The cap is now 64 (the
-      // pending cap), and a new frame beyond it evicts the OLDEST incomplete
-      // reassembly (its request times out on its own) instead of throwing.
-      if(this.chunks.size>=64) { const oldest=this.chunks.keys().next().value; const stale=this.chunks.get(oldest); if(stale) clearTimeout(stale.expireTimer); this.chunks.delete(oldest); }
-      record={created:now,count,parts:new Map(),size:0}; this.chunks.set(id,record); this.expireChunkLater(id,record);
+    let assembled;
+    if(count===1&&!this.chunks.has(id)) {
+      assembled=payload;
+    } else {
+      const now=Date.now();
+      let record=this.chunks.get(id);
+      if(!record) {
+        // Audit #136: the table used to be capped at 16 with a throw, so 17
+        // concurrent multi-chunk responses — each legal, and the client allows
+        // 64 pendings — killed the whole connection. The cap is now 64 (the
+        // pending cap), and a new frame beyond it evicts the OLDEST incomplete
+        // reassembly (its request times out on its own) instead of throwing.
+        if(this.chunks.size>=64) { const oldest=this.chunks.keys().next().value; const stale=this.chunks.get(oldest); if(stale) clearTimeout(stale.expireTimer); this.chunks.delete(oldest); }
+        record={created:now,count,parts:new Map(),size:0}; this.chunks.set(id,record); this.expireChunkLater(id,record);
+      }
+      // Audit #137: a retransmitted chunk (the gateway resends when an ack is
+      // lost) used to be fatal to the connection. An identical duplicate is
+      // simply ignored; a conflicting one drops only its own reassembly.
+      if(record.count!==count) { clearTimeout(record.expireTimer); this.chunks.delete(id); return null; }
+      if(record.parts.has(index)) {
+        if(record.parts.get(index).equals(payload)) return null;
+        clearTimeout(record.expireTimer); this.chunks.delete(id); return null;
+      }
+      // Total-bytes cap (see MAX_REASSEMBLY_TOTAL_BYTES): make room for this
+      // chunk by evicting the OLDEST other incomplete reassembly. Computed from
+      // the map itself, so every delete/evict path above stays consistent.
+      let total=0; for(const v of this.chunks.values()) total+=v.size;
+      while(total+payload.length>MAX_REASSEMBLY_TOTAL_BYTES) {
+        let oldestKey=null;
+        for(const k of this.chunks.keys()) if(k!==id) { oldestKey=k; break; }
+        if(oldestKey===null) break;
+        const stale=this.chunks.get(oldestKey); clearTimeout(stale.expireTimer); total-=stale.size; this.chunks.delete(oldestKey);
+      }
+      record.parts.set(index,payload); record.size+=payload.length;
+      if(record.size>16*1024*1024) throw new Error('Muse response too large');
+      if(record.parts.size<count) return null;
+      clearTimeout(record.expireTimer); this.chunks.delete(id);
+      assembled=cat(...Array.from({length:count},(_,i)=>record.parts.get(i)));
     }
-    // Audit #137: a retransmitted chunk (the gateway resends when an ack is
-    // lost) used to be fatal to the connection. An identical duplicate is
-    // simply ignored; a conflicting one drops only its own reassembly.
-    if(record.count!==count) { clearTimeout(record.expireTimer); this.chunks.delete(id); return null; }
-    if(record.parts.has(index)) {
-      if(record.parts.get(index).equals(payload)) return null;
-      clearTimeout(record.expireTimer); this.chunks.delete(id); return null;
-    }
-    // Total-bytes cap (see MAX_REASSEMBLY_TOTAL_BYTES): make room for this
-    // chunk by evicting the OLDEST other incomplete reassembly. Computed from
-    // the map itself, so every delete/evict path above stays consistent.
-    let total=0; for(const v of this.chunks.values()) total+=v.size;
-    while(total+payload.length>MAX_REASSEMBLY_TOTAL_BYTES) {
-      let oldestKey=null;
-      for(const k of this.chunks.keys()) if(k!==id) { oldestKey=k; break; }
-      if(oldestKey===null) break;
-      const stale=this.chunks.get(oldestKey); clearTimeout(stale.expireTimer); total-=stale.size; this.chunks.delete(oldestKey);
-    }
-    record.parts.set(index,payload); record.size+=payload.length;
-    if(record.size>16*1024*1024) throw new Error('Muse response too large');
-    if(record.parts.size<count) return null;
-    clearTimeout(record.expireTimer); this.chunks.delete(id);
-    const envelope=fields(cat(...Array.from({length:count},(_,i)=>record.parts.get(i))));
+    const envelope=fields(assembled);
     const frame=fields(first(envelope,1,EMPTY)), streamId=first(frame,1,0n);
     if(frame.has(3)) {
       const r=fields(first(frame,3)); return {id:streamId,type:'response',status:Number(first(r,1,0n)),headers:(r.get(2)||[]).map(h=>{const f=fields(h);return [first(f,1,EMPTY).toString(),first(f,2,EMPTY).toString()];}),body:first(r,3,EMPTY),end:first(r,4,0n)===1n};

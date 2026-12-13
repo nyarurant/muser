@@ -10,6 +10,10 @@ import path from 'node:path';
 import {COMMANDS} from './controller.mjs';
 import {createMd} from './md.mjs';
 import {sanitizeEmbeds} from './sanitize.mjs';
+import {menuRows, menuRowAt} from './menu-filter.mjs';
+import {drawPanelLines} from './panel.mjs';
+import {wrapInk as fsWrapInk, truncateEnd as fsTruncateEnd, oneLine} from './fs/draw/primitives.mjs';
+import {thinkingTailLines} from './fs/draw/live/thinking-tail.mjs';
 const require = createRequire(import.meta.url);
 const {c, width, truncate, pad, strip, wrap: wrapText} = require('../tui/term.js');
 const {logo} = require('../tui/logo.js');
@@ -26,7 +30,7 @@ const h = React.createElement;
 // NO_COLOR (no-color.org): Ink colours everything through this chalk, which does not look at it.
 if (!require('../settings.js').switchValue('color')) chalk.level = 0;
 // Spinners stand still with "motion" off in /settings (or MUSER_REDUCED_MOTION=1).
-const {switchValue} = require('../settings.js');
+const {switchValue, snapshot: settingsSnapshot} = require('../settings.js');
 const ACCENT = '#b4a0ff', DIM = '#5f5f69', GRAY = '#8c8c96';
 const SPIN = ['✻', '✽', '✶', '✳', '✢', '·', '✢', '✳', '✶', '✽'];
 const TITLES = {'shell.output': 'Output', 'shell.kill': 'Kill', 'shell.list': 'Shells', 'code.read': 'Read', 'code.grep': 'Search', 'code.glob': 'Glob', 'code.edit': 'Update', 'code.write': 'Write', 'code.apply_patch': 'Patch', 'todo.write': 'Todo', 'skill.read': 'Skill'};
@@ -230,16 +234,16 @@ function Md({rows, first, W}) {
 }
 function todoLine(t) {
   const content = String(t?.content ?? '');
-  if (t.status === 'completed') return c.faint('☒ ' + c.strike(content));
-  if (t.status === 'in_progress') return c.accent('◼ ') + c.bold(content);
+  if (t?.status === 'completed') return c.faint('☒ ' + c.strike(content));
+  if (t?.status === 'in_progress') return c.accent('◼ ') + c.bold(content);
   return c.gray('☐ ') + content;
 }
 // A todo as a hanging-indent row (the /todos entry): the marker keeps its own column, so a
 // wrapped item continues under its text, not at the left edge (first B18, deep r3 R20).
 function TodoRow({td}) {
   const content = String(td?.content ?? '');
-  const mark = td.status === 'completed' ? c.faint('☒ ') : td.status === 'in_progress' ? c.accent('◼ ') : c.gray('☐ ');
-  const text = td.status === 'completed' ? c.faint(c.strike(content)) : td.status === 'in_progress' ? c.bold(content) : content;
+  const mark = td?.status === 'completed' ? c.faint('☒ ') : td?.status === 'in_progress' ? c.accent('◼ ') : c.gray('☐ ');
+  const text = td?.status === 'completed' ? c.faint(c.strike(content)) : td?.status === 'in_progress' ? c.bold(content) : content;
   return h(Box, null, h(Text, null, '  '), h(Box, {flexShrink: 0}, h(Text, null, mark)), h(Box, {flexShrink: 1}, h(Text, {wrap: 'wrap'}, text || ' ')));
 }
 function Diff({diff, W, max = 30, omitted = 0}) {
@@ -282,7 +286,7 @@ function Tool({call, cwd, W}) {
   // the tail hid the command's verb — 'npm test' read as '…test' — which is
   // the part that says what the call does. The header Line truncates at the
   // screen width anyway.
-  const sumText = String(call.summary || ''), sumShown = truncateEnd(sumText, Math.max(8, W - width(title(call)) - 5));
+  const sumText = oneLine(call.summary || ''), sumShown = truncateEnd(sumText, Math.max(8, W - width(title(call)) - 5));
   const kids = [h(Line, {key: 'h'}, mark(glyphFor(call) + ' ') + c.bold(title(call)) + c.gray('(' + sumShown + ')'))];
   if (!call.ok) {
     const errText = String(call.error || '');
@@ -406,6 +410,22 @@ function Entry({e, ctrl, W}) {
         ...(body.length > max ? [h(Line, {key: 'more', color: DIM}, t('… ほか {n} 行（/agents で全文）', {n: body.length - max}))] : []));
     }
     case 'tool': return h(Tool, {call: e.call, cwd: a.cwd, W});
+    case 'thinking-part': { // thinking written out as it streams (fs: entries/thinking.mjs drawThinkingPart)
+      const lines = String(e.text || '').split('\n').map(l => l.trimEnd()).filter(l => l.trim());
+      if (!lines.length) return null;
+      return h(Box, {flexDirection: 'column'},
+        ...(e.first ? [h(Text, {key: 'head', color: GRAY}, '✻ ' + t('考えたこと'))] : []),
+        ...lines.map((l, i) => h(Box, {key: i, paddingLeft: 2}, h(Text, {color: DIM, wrap: 'wrap'}, sanitizeEmbeds(l)))));
+    }
+    case 'thinking': { // an engine's thinking, folded (fs: entries/thinking.mjs); the whole text is in /output
+      if (e.streamed) return h(Text, null, ' '); // already written out above as 'thinking-part' entries: just the gap
+      const lines = String(e.text || '').split('\n').map(l => l.trimEnd()).filter(l => l.trim()), shown = lines.slice(0, 3);
+      if (!shown.length) return null;
+      return h(Box, {flexDirection: 'column', marginBottom: 1},
+        h(Text, {color: GRAY}, '✻ ' + t('考えたこと')),
+        ...shown.map((l, i) => h(Box, {key: i, paddingLeft: 2}, h(Text, {color: DIM, wrap: 'wrap'}, sanitizeEmbeds(l)))),
+        ...(lines.length > 3 ? [h(Box, {key: 'more', paddingLeft: 2}, h(Text, {color: DIM}, t('… ほか {n} 行（/output で全文）', {n: lines.length - 3})))] : []));
+    }
     case 'past': { // tools and Muse steps of a turn shown again on resume, compact
       const lines = [
         // A failed step carries a ✗ mark as well as its red, like an error note
@@ -461,8 +481,11 @@ function Entry({e, ctrl, W}) {
           : [h(Box, {key: 'keys', paddingLeft: 2, flexWrap: 'wrap', width: W}, ...keys.map((k, i) => h(Box, {key: i, width: cellW, flexShrink: 0}, h(Text, {color: GRAY, wrap: 'truncate-end'}, k))))]));
     }
     case 'todos': return h(Box, {flexDirection: 'column', marginBottom: 1}, (e.todos || []).length ? e.todos.map((td, i) => h(TodoRow, {key: i, td})) : h(Text, {color: GRAY}, t('  Todo はまだありません。')));
-    case 'status': { const gwStatus = a.client.status === 'connected' ? t('接続中') : a.client.status === 'demo' ? 'demo' : String(a.client.status || ''); const rows = [
-      ['Muse', ctrl.museName + c.faint('  ' + t('ゲートウェイ') + ' ' + gwStatus)], [t('端末'), a.constructor.DEVICE + (a.nodeSlot?.slot ? c.faint('  ' + t('窓 {n}', {n: a.nodeSlot.slot})) : '') + '  ' + (a.device?.connected ? c.green(t('接続中')) : c.red(t('未接続')))],
+    case 'status': { const gwStatus = a.client.status === 'connected' ? t('接続中') : a.client.status === 'demo' ? 'demo' : String(a.client.status || ''); const localP = a.local ? a.provider : null; const rows = [
+      // A local model answers this chat: its row leads, and the Muse gateway / device
+      // rows say they are not used here (neutral) instead of reading as disconnected.
+      ...(localP ? [[t('モデル'), require('../providers.js').display(localP.label, localP.model) + c.faint('  ' + localP.baseURL + (a.providerContext ? '  ' + require('../providers.js').contextText(a.providerContext) : ''))]] : []),
+      ['Muse', ctrl.museName + c.faint('  ' + t('ゲートウェイ') + ' ' + (localP ? t('この会話では使いません') : gwStatus))], [t('端末'), a.constructor.DEVICE + (a.nodeSlot?.slot ? c.faint('  ' + t('窓 {n}', {n: a.nodeSlot.slot})) : '') + '  ' + (localP ? c.faint(t('この会話では使いません')) : (a.device?.connected ? c.green(t('接続中')) : c.red(t('未接続'))))],
       [t('会話'), (a.session.title || t('(新規)')) + c.faint('  ' + a.session.id)], [t('場所'), a.cwd], [t('承認'), t(LABELS[a.mode])],
       // Which account's Muse this window talks to (several accounts: src/accounts.js).
       // The id is added only after a name: an unnamed account read "2  2".
@@ -542,7 +565,7 @@ function Running({r}) {
   const n = useTick(true);
   const all = [...(r.tail || []), ...(r.now?.trim() ? [r.now] : [])], shown = all.slice(-5), hidden = all.length - shown.length;
   return h(Box, {flexDirection: 'column'},
-    h(Line, null, c.accent(SPIN[n % SPIN.length]) + ' ' + c.bold(title(r.call)) + c.gray('(' + (r.call.summary || '') + ')')),
+    h(Line, null, c.accent(SPIN[n % SPIN.length]) + ' ' + c.bold(title(r.call)) + c.gray('(' + oneLine(r.call.summary || '') + ')')),
     // The last-5-lines window says how much it hides (first U6).
     ...(hidden ? [h(Line, {key: 'more', color: DIM}, '  │ ' + t('… ほか {n} 行', {n: hidden}))] : []),
     ...shown.map((l, i) => h(Line, {key: i, color: DIM}, '  │ ' + l)));
@@ -624,7 +647,7 @@ function Approval({a, ctrl, W}) {
   if (call.tellClaim) rows.push(h(Text, {key: 'tc', color: '#e6be64'}, t('このファイルは {name} が担当中です', {name: call.tellClaim.name})));
   return h(Box, {flexDirection: 'column', marginTop: 1},
     h(Box, {flexDirection: 'column', borderStyle: 'round', borderColor: '#e6be64', paddingX: 1, width: W},
-      h(Line, null, (call.agent && call.agent !== 'main' ? c.accent(t('[エージェント {agent}] ', {agent: call.agent})) : '') + c.yellow(c.bold(call.kind === 'exec' ? title(call) + t(' コマンド') : title(call))) + (call.kind === 'exec' ? '' : '  ' + (call.summary || ''))),
+      h(Line, null, (call.agent && call.agent !== 'main' ? c.accent(t('[エージェント {agent}] ', {agent: call.agent})) : '') + c.yellow(c.bold(call.kind === 'exec' ? title(call) + t(' コマンド') : title(call))) + (call.kind === 'exec' ? '' : '  ' + oneLine(call.summary || ''))),
       h(Box, {flexDirection: 'column', marginY: 1}, rows),
       h(Text, {bold: true}, call.kind === 'exec' || call.kind === 'mcp' ? t('実行していい？') : t('この変更をしていい？')),
       // Option labels wrap: the permanent-allow option names its target at its END, which
@@ -635,27 +658,67 @@ function Approval({a, ctrl, W}) {
 const MENU_ROWS = 12;
 function Menu({m, W}) {
   const opts = m.options || [];
+  // Type-to-filter and collapsible genres (menu-filter.mjs): the rows are the options shown,
+  // and for a collapsible menu (/settings) the genre headings too, each opening and closing.
+  const rows = menuRows(m), at = menuRowAt(m, rows), filter = String(m.filter || '');
+  const curRow = at >= 0 ? rows[at] : null;
+  const optRows = rows.filter(r => r.kind === 'opt');
+  const numOf = new Map(optRows.map((r, n) => [r.i, n + 1]));
+  // Under the list: what the option under the cursor does, or what a heading holds.
+  const help = !curRow ? null : curRow.kind === 'opt' ? opts[curRow.i]?.help
+    : t('{n} 項目: {names}', {n: curRow.count, names: opts.filter(o => (o.group || '') === curRow.group).map(o => o.label).join('、')});
   // A hint that does not fit beside the title gets its own wrapped line: on one truncated
   // line the 60-second auto-decision and the "picking stops it" warning vanished (r3 R3/R5).
   const hintOwn = m.hint && width(String(m.title || '')) + 3 + width(m.hint) > W - 6;
+  // A menu with a search field / folding genres (/settings) keeps one height (asked for
+  // 2026-12-12): the list area is always the full window, the scroll marks keep their lines and
+  // the help is HELP_LINES lines (the fullscreen draw does the same).
+  // Every menu keeps one height while the cursor moves (the fullscreen draw's rule, same
+  // numbers): a row's description is one line; when some description does not fit there, the
+  // one under the cursor is shown whole under the list, as tall as the longest (at most 3).
+  const fixed = !!(m.collapsible || m.filterable), HELP_LINES = 3, DETAIL_LINES = 3;
+  const narrowM = W < 50, indentM = m.collapsible ? 2 : 0, inner = W - 4;
+  const labelWM = Math.min(Math.floor(W * 0.45), optRows.reduce((mx, r) => Math.max(mx, width(numOf.get(r.i) + '. ' + opts[r.i].label) + 4 + indentM), 28));
+  const descRoom = narrowM ? inner - 2 - indentM : inner - labelWM - 2;
+  const needsDetail = !fixed && opts.some(o => o.desc && width(String(o.desc)) > descRoom);
+  const detailOf = text => text ? fsWrapInk(c.gray(text), inner) : [];
+  const detailH = fixed ? HELP_LINES : needsDetail ? Math.min(DETAIL_LINES, opts.reduce((mx, o) => Math.max(mx, detailOf(o.desc).length), 0)) : 0;
+  const detailText = fixed ? help : needsDetail && curRow?.kind === 'opt' ? opts[curRow.i]?.desc : null;
+  const marks = fixed || rows.length > MENU_ROWS;
+  const helpLines = (() => {
+    if (!detailH) return null;
+    const lines = detailOf(detailText);
+    const shown = lines.slice(0, detailH);
+    if (lines.length > detailH) shown[detailH - 1] = fsTruncateEnd(lines[detailH - 1], inner - 1) + c.gray('…');
+    while (shown.length < detailH) shown.push(' ');
+    return shown;
+  })();
+  const heading = (r, on) => (on ? c.accent('❯ ') : '  ') + c.accent(c.bold((r.open ? '▾ ' : '▸ ') + r.group)) + c.faint('  ' + t('{n} 項目', {n: r.count}));
   return h(Box, {flexDirection: 'column', marginTop: 1},
     h(Box, {flexDirection: 'column', borderStyle: 'round', borderColor: ACCENT, paddingX: 1, width: W},
       h(Line, null, c.accent(c.bold(m.title)) + (m.hint && !hintOwn ? c.faint('   ' + m.hint) : '')),
       ...(hintOwn ? [h(Text, {key: 'hint', color: DIM, wrap: 'wrap'}, m.hint)] : []),
+      // The search field is always there on a filterable menu (asked for 2026-12-12).
+      ...(m.filterable ? [h(Line, {key: 'filter'}, c.faint(t('検索: ')) + (filter ? c.text(filter) + c.accent('▏') : c.accent('▏') + c.faint(t('文字を打つと絞り込みます'))))] : []),
       h(Text, null, ' '),
       ...(opts.length ? [] : [h(Line, {key: 'none', color: DIM}, t('選択肢がありません'))]),
+      ...(opts.length && !rows.length ? [h(Line, {key: 'nomatch', color: DIM}, t('「{q}」に合う項目はありません', {q: filter}))] : []),
       // The label column fits the longest label (English ones run longer), within limits. Long
       // lists (/skills) show a window of MENU_ROWS around the cursor, so the box fits the screen.
       ...((labelW => {
-        const n = opts.length, start = n <= MENU_ROWS ? 0 : Math.max(0, Math.min(m.index - Math.floor(MENU_ROWS / 2), n - MENU_ROWS)), end = Math.min(n, start + MENU_ROWS);
+        const n = rows.length, pos0 = Math.max(0, at), start = n <= MENU_ROWS ? 0 : Math.max(0, Math.min(pos0 - Math.floor(MENU_ROWS / 2), n - MENU_ROWS)), end = Math.min(n, start + MENU_ROWS);
         // Under 50 columns the label column goes: the label takes the whole row and the
         // description goes under it, so rows sharing a long prefix stay tellable (first B4).
         const narrow = W < 50;
         return [
-          ...(start > 0 ? [h(Text, {key: 'up', color: DIM}, '  ' + t('↑ ほか {n} 件', {n: start}))] : []),
-          ...opts.slice(start, end).flatMap((o, j) => {
-            const i = start + j, on = i === m.index, mark = o.mark || o.value === m.current ? c.green(' ✓') : '';
-            const label = (i + 1) + '. ' + o.label, col = o.danger ? c.red : c.text;
+          ...(start > 0 ? [h(Text, {key: 'up', color: DIM}, '  ' + t('↑ ほか {n} 件', {n: start}))] : marks ? [h(Text, {key: 'up'}, ' ')] : []),
+          ...rows.slice(start, end).flatMap((r, j) => {
+            const on = start + j === at;
+            if (r.kind === 'group') return [h(Line, {key: 'g' + r.group}, truncateEnd(heading(r, on), W - 4))];
+            const i = r.i, o = opts[i], mark = o.mark || o.value === m.current ? c.green(' ✓') : '';
+            const label = numOf.get(i) + '. ' + o.label, col = o.danger ? c.red : c.text;
+            // A collapsible menu's options sit under their heading, indented.
+            const indent = m.collapsible ? 2 : 0;
             // The label box is 2 cells short of its column, so a label cut at the column
             // edge still leaves a gap before the description (deep r3 R6). The selected
             // row's description wraps whole instead of being cut (first I4); an unselected
@@ -667,20 +730,35 @@ function Menu({m, W}) {
             // row minus the cursor column in narrow mode, the label column otherwise.
             const styledLabel = (on ? c.bold(col(label)) : col(label)) + mark;
             const row = narrow
-              ? h(Box, {key: i, flexDirection: 'column'}, h(Box, null, h(Box, {flexShrink: 0, width: 2}, h(Text, null, on ? c.accent('❯') : ' ')), h(Box, {flexShrink: 1}, h(Line, null, truncateMiddle(styledLabel, W - 6)))),
-                o.desc ? h(Box, {paddingLeft: 2}, h(Text, {color: on ? GRAY : DIM, wrap: on ? 'wrap' : 'truncate-end'}, o.desc)) : null)
-              : h(Box, {key: i}, h(Box, {flexShrink: 0, width: 2}, h(Text, null, on ? c.accent('❯') : ' ')), h(Box, {width: Math.max(4, labelW - 2), flexShrink: 0, marginRight: 2}, h(Line, null, truncateMiddle(styledLabel, Math.max(4, labelW - 2)))),
-                h(Box, {flexShrink: 1}, h(Text, {color: on ? GRAY : DIM, wrap: on ? 'wrap' : 'truncate-end'}, o.desc || '')));
-            // A genre header when the group changes (/settings groups its rows):
-            // display only — numbering and picking stay per option. The first
-            // visible row always gets its header, so a scrolled window still
-            // says which genre it is in.
-            return o.group && (j === 0 || opts[i - 1]?.group !== o.group) ? [h(Text, {key: 'h' + i, bold: true, color: ACCENT}, o.group), row] : [row];
+              ? h(Box, {key: i, flexDirection: 'column', paddingLeft: indent}, h(Box, null, h(Box, {flexShrink: 0, width: 2}, h(Text, null, on ? c.accent('❯') : ' ')), h(Box, {flexShrink: 1}, h(Line, null, truncateMiddle(styledLabel, W - 6 - indent)))),
+                o.desc ? h(Box, {paddingLeft: 2}, h(Text, {color: on ? GRAY : DIM, wrap: 'truncate-end'}, o.desc)) : null)
+              : h(Box, {key: i, paddingLeft: indent}, h(Box, {flexShrink: 0, width: 2}, h(Text, null, on ? c.accent('❯') : ' ')), h(Box, {width: Math.max(4, labelW - 2 - indent), flexShrink: 0, marginRight: 2}, h(Line, null, truncateMiddle(styledLabel, Math.max(4, labelW - 2 - indent)))),
+                h(Box, {flexShrink: 1}, h(Text, {color: on ? GRAY : DIM, wrap: 'truncate-end'}, o.desc || '')));
+            // A genre header when the group changes (a grouped menu that does not fold):
+            // display only — numbering and picking stay per option. The first visible row
+            // always gets its header, so a scrolled window still says which genre it is in.
+            if (!m.collapsible && o.group && (j === 0 || opts[rows[start + j - 1]?.i]?.group !== o.group)) return [h(Text, {key: 'h' + i, bold: true, color: ACCENT}, o.group), row];
+            return [row];
           }),
-          ...(end < n ? [h(Text, {key: 'down', color: DIM}, '  ' + t('↓ ほか {n} 件', {n: n - end}))] : []),
+          ...(fixed ? Array.from({length: Math.max(0, MENU_ROWS - (end - start) - (opts.length && !rows.length ? 1 : 0))}, (_, k) => h(Text, {key: 'pad' + k}, ' ')) : []),
+          ...(end < n ? [h(Text, {key: 'down', color: DIM}, '  ' + t('↓ ほか {n} 件', {n: n - end}))] : marks ? [h(Text, {key: 'down'}, ' ')] : []),
         ];
-      })(Math.min(Math.floor(W * 0.45), opts.reduce((mx, o, i) => Math.max(mx, width((i + 1) + '. ' + o.label) + 4), 28))))),
-    h(Text, {color: DIM}, opts.length ? t('  ↑↓ で選んで enter · 数字 · esc で閉じる') : t('  esc で閉じる')));
+      })(Math.min(Math.floor(W * 0.45), optRows.reduce((mx, r) => Math.max(mx, width(numOf.get(r.i) + '. ' + opts[r.i].label) + 4 + (m.collapsible ? 2 : 0)), 28)))),
+      // Under the list, whole, so the value column beside each label stays short.
+      ...(helpLines ? [h(Text, {key: 'hgap'}, ' '), ...helpLines.map((l, k) => h(Line, {key: 'help' + k}, l))] : [])),
+    h(Text, {color: DIM}, menuFooter(m, opts, filter)));
+}
+// A panel (src/ui/panel.mjs): the same lines the fullscreen screen draws, one Line each.
+function Panel({p, W}) {
+  const {lines} = drawPanelLines(p, {W, rows: process.stdout.rows || 40});
+  return h(Box, {flexDirection: 'column'}, ...lines.map((l, k) => h(Line, {key: k}, l || ' ')));
+}
+// The keys line under a menu.
+function menuFooter(m, opts, filter) {
+  if (!opts.length) return t('  esc で閉じる');
+  if (m.collapsible) return filter ? t('  ↑↓ で選んで enter · 数字 · esc で検索を消す') : t('  ↑↓ で選んで enter で開く・選ぶ · ← で閉じる · 文字で検索 · esc で閉じる');
+  if (m.filterable) return filter ? t('  ↑↓ で選んで enter · 数字 · esc で絞り込みを消す') : t('  ↑↓ で選んで enter · 数字 · 文字を打つと絞り込み · esc で閉じる');
+  return t('  ↑↓ で選んで enter · 数字 · esc で閉じる');
 }
 // Wrap one logical line into display rows of at most paneW cells, by grapheme
 // cluster (a cluster wider than the pane gets a row of its own rather than
@@ -738,8 +816,11 @@ function Question({q, W}) {
     const sel = q.index < opts.length ? opts[q.index] : null, preview = sel?.preview ? String(sel.preview) : null;
     // Under 60 columns the preview goes UNDER the options at full width: side by side, its
     // pane was a few cells wide and every line broke mid-phrase (first B6).
-    const vertical = !!preview && W < 60;
-    const leftW = preview && !vertical ? Math.max(20, Math.floor(innerW * 0.45)) : innerW;
+    // One layout whatever is selected (the fullscreen draw's rule, same numbers): the columns
+    // and the preview pane's room follow whether ANY option has a preview.
+    const anyPreview = opts.some(o => o.preview);
+    const vertical = anyPreview && W < 60;
+    const leftW = anyPreview && !vertical ? Math.max(20, Math.floor(innerW * 0.45)) : innerW;
     opts.forEach((o, i) => {
       const on = i === q.index, box = cur.multi ? (checked.includes(i) ? '[✓] ' : '[ ] ') : '';
       // The label is cut in the MIDDLE when it does not fit (the fs draw's
@@ -751,7 +832,8 @@ function Question({q, W}) {
       rows.push(h(Line, {key: 'o' + i}, (on ? c.accent('❯ ') : '  ') + box + (on ? c.bold(label) : label)));
       // The selected option's description wraps whole: it is the text being chosen between,
       // and a truncated description cannot be read anywhere else (first B5).
-      if (o.description) rows.push(on ? h(Text, {key: 'd' + i, color: DIM, wrap: 'wrap'}, ' '.repeat(2 + box.length + String(i + 1).length + 2) + o.description) : h(Line, {key: 'd' + i, color: DIM}, ' '.repeat(2 + box.length + String(i + 1).length + 2) + o.description));
+      // One line for every option, the selected one too; its whole text goes under the list.
+      if (o.description) rows.push(h(Line, {key: 'd' + i, color: DIM}, ' '.repeat(2 + box.length + String(i + 1).length + 2) + o.description));
     });
     // Type-something is the last numbered choice (n+1), with a checkbox in
     // multi select that follows the typed answer, then a dim separator and
@@ -767,7 +849,14 @@ function Question({q, W}) {
     rows.push(h(Line, {key: 'chat', color: DIM}, (chatOn ? c.accent('❯ ') : '  ') + (chatOn ? c.bold(chatLabel) : chatLabel)));
     const left = h(Box, {key: 'left', flexDirection: 'column', flexShrink: 0, width: leftW}, rows);
     let right = null, previewHidden = 0;
-    if (preview) {
+    const paneWQ = anyPreview ? (vertical ? Math.max(1, innerW - 4) : Math.max(1, W - leftW - 8)) : 0;
+    const rowsOfQ = text => String(text).split('\n').flatMap(l => wrapDisplayRows(l, paneWQ));
+    const maxPreviewRows = anyPreview ? Math.max(0, ...opts.filter(o => o.preview).map(o => rowsOfQ(o.preview).length)) : 0;
+    const paneRows = Math.min(maxPreviewRows, 8);
+    if (anyPreview && !preview && paneRows > 0) {
+      // This option has no preview: the pane's room stays, empty.
+      right = h(Box, {key: 'right', flexShrink: 1, height: paneRows + 2});
+    } else if (preview) {
       // Cap by DISPLAY rows, not logical lines (deep Part B R2-1): one long
       // logical line at width 30 used to wrap to 237 rows because slice(0, 8)
       // counted lines before wrapping. Wrap each logical line to the preview
@@ -778,6 +867,7 @@ function Question({q, W}) {
       const displayRows = preview.split('\n').flatMap(l => wrapDisplayRows(l, paneW));
       const shown = displayRows.slice(0, 8);
       previewHidden = displayRows.length - shown.length;
+      while (shown.length < paneRows) shown.push('');
       right = h(Box, {key: 'right', flexShrink: 1}, h(Box, {flexDirection: 'column', flexShrink: 1, borderStyle: 'single', paddingX: 1},
         ...shown.map((l, i) => h(Text, {key: 'p' + i, wrap: 'truncate-end'}, l || ' '))));
     }
@@ -785,7 +875,20 @@ function Question({q, W}) {
     // The omitted note goes under the body, not inside the pane: at width 30
     // the pane is a few cells wide and a note inside it was truncated away to
     // nothing, so the cut was silent exactly where it was largest.
+    // The selected option's whole description, as tall as the longest (at most 3 lines), when
+    // some description does not fit its one line.
+    const indOf = i => 2 + (cur.multi ? 4 : 0) + String(i + 1).length + 2;
+    const needsDetail = opts.some((o, i) => o.description && indOf(i) + width(String(o.description)) > leftW);
+    const detailOf = text => text ? fsWrapInk(c.faint(text), innerW) : [];
+    const detailH = needsDetail ? Math.min(3, Math.max(0, ...opts.map(o => detailOf(o.description).length))) : 0;
+    if (detailH) {
+      const lines = detailOf(sel?.description), shown = lines.slice(0, detailH);
+      if (lines.length > detailH) shown[detailH - 1] = fsTruncateEnd(lines[detailH - 1], innerW - 1) + c.faint('…');
+      while (shown.length < detailH) shown.push(' ');
+      kids.push(h(Text, {key: 'dgap'}, ' '), ...shown.map((l, k) => h(Line, {key: 'dl' + k}, l)));
+    }
     if (previewHidden > 0) kids.push(h(Line, {key: 'pcut', color: '#e6be64'}, '  ' + t('✂ {n} 行を省略', {n: previewHidden})));
+    else if (maxPreviewRows > 8) kids.push(h(Text, {key: 'pcut'}, ' '));
     const note = q.mode === 'notes' ? t('メモ: {text}', {text: (q.typeText || '') + '▌'}) : q.notes ? t('メモ: {text}', {text: q.notes}) : t('メモ: n で追加');
     kids.push(h(Text, {key: 'notes', color: '#78aaf0', italic: true}, note));
   }
@@ -796,7 +899,10 @@ function Question({q, W}) {
     h(Text, {color: DIM, wrap: 'wrap'}, '  ' + footer));
 }
 // Wraps the buffer by display cells so the caret position is exact.
+// 1-slot memo so Live(promptRowsFor) and Prompt() share one pass per render.
+let _layoutCache = null;
 function layout(text, pos, max) {
+  if (_layoutCache && _layoutCache.text === text && _layoutCache.pos === pos && _layoutCache.max === max) return _layoutCache.res;
   const lines = [''], widths = [0]; let cur = {row: 0, col: 0}, i = 0;
   for (const ch of graphemesOf(text)) {
     if (i === pos) cur = {row: lines.length - 1, col: widths[widths.length - 1]};
@@ -807,7 +913,9 @@ function layout(text, pos, max) {
     lines[lines.length - 1] += ch; widths[widths.length - 1] += w;
   }
   if (i <= pos) cur = {row: lines.length - 1, col: widths[widths.length - 1]};
-  return {lines, cur};
+  const res = {lines, cur};
+  _layoutCache = {text, pos, max, res};
+  return res;
 }
 function Chips({list, W}) {
   if (!list?.length) return null;
@@ -887,7 +995,8 @@ function Footer({s, ctrl, W}) {
     // Every match, not mentions' COMPLETE_LIMIT of 6 (deep Part B R4-1): the
     // list below is a window that follows the selection, so all candidates
     // stay reachable by ↑↓ / tab and the total can be shown.
-    const list = mentionComplete(at.fragment, ctrl.agent.cwd, 10000, () => ctrl.set({}));
+    const onMentionReady = ctrl._onMentionReady || (ctrl._onMentionReady = () => ctrl.set({}));
+    const list = mentionComplete(at.fragment, ctrl.agent.cwd, 10000, onMentionReady);
     const diag = mentionDiag();
     // The listing diagnostic matters whenever it is not a clean rg run — a walk fallback or an
     // error explains odd results even when there ARE matches, not only when there are none.
@@ -926,7 +1035,8 @@ function Footer({s, ctrl, W}) {
       ...(start + WIN < dctx.list.length ? [h(Line, {key: 'down', color: DIM}, '  ' + t('↓ ほか {n} 件', {n: dctx.list.length - start - WIN}))] : []),
       h(Line, {key: 'keys', color: DIM}, '  ' + keyHint(W)));
   }
-  if (s.text.trimStart().startsWith('!')) return h(Box, {paddingX: 1}, h(Line, null, c.yellow(t('! シェルモード')) + (W < 44 ? c.faint(' PowerShell') : c.faint(require('../settings.js').switchValue('bangAutoSend') ? t('   PowerShell で実行 · 終わったら出力を Muse へ') : t('   PowerShell で実行 · 出力は次のメッセージで Muse へ')))));
+  const sw = settingsSnapshot();
+  if (s.text.trimStart().startsWith('!')) return h(Box, {paddingX: 1}, h(Line, null, c.yellow(t('! シェルモード')) + (W < 44 ? c.faint(' PowerShell') : c.faint(switchValue('bangAutoSend', sw) ? t('   PowerShell で実行 · 終わったら出力を Muse へ') : t('   PowerShell で実行 · 出力は次のメッセージで Muse へ')))));
   if (s.text.startsWith('/') && !s.text.includes(' ')) {
     const list = COMMANDS.filter(([n]) => n.startsWith(s.text));
     const sel = ctrl.slashIndex(s.text, list.length);
@@ -953,16 +1063,23 @@ function Footer({s, ctrl, W}) {
   // The lane is cut at its END when the screen is narrow, so what matters most goes FIRST:
   // which account is active, a pending account switch, and the weekly usage — the device
   // name and folder used to push exactly those off the screen (first B2, deep r3 R11).
-  if (s.account?.label) lane.push(s.account.label);
-  if (s.accountReserved) lane.push(t('→ {label} に切替予定', {label: s.accountReserved}));
-  if (switchValue('footerUsage') && s.plan?.percentUsed != null) lane.push(t('週 {n}%', {n: s.plan.percentUsed}));
-  if (switchValue('footerDevice')) lane.push(ctrl.agent.constructor.DEVICE + (switchValue('footerSlot') && slotNo ? ' ' + t('窓 {n}', {n: slotNo}) : ''));
-  else if (switchValue('footerSlot') && slotNo) lane.push(t('窓 {n}', {n: slotNo}));
-  if (switchValue('footerCwd') && ctrl.agent.cwd) lane.push(path.basename(ctrl.agent.cwd));
-  if (switchValue('footerName')) lane.push(ctrl.museName);
-  if (switchValue('footerSession') && ctrl.agent.session?.turns && ctrl.agent.client?.status !== 'demo') lane.push(ctrl.agent.session.id.slice(0, 8));
-  if (switchValue('footerVersion')) lane.push('v' + ctrl.version);
-  if (switchValue('footerClock')) { const d = new Date(); lane.push(d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0')); }
+  // On a local model (/model) its name and how full its context window is take the account's
+  // and the weekly plan's place: neither applies to it.
+  if (s.provider) {
+    lane.push(s.provider.label);
+    if (switchValue('footerUsage', sw) && s.context?.limit) lane.push(require('../providers.js').contextText(s.context));
+  } else {
+    if (s.account?.label) lane.push(s.account.label);
+    if (s.accountReserved) lane.push(t('→ {label} に切替予定', {label: s.accountReserved}));
+    if (switchValue('footerUsage', sw) && s.plan?.percentUsed != null) lane.push(t('週 {n}%', {n: s.plan.percentUsed}));
+  }
+  if (switchValue('footerDevice', sw)) lane.push(ctrl.agent.constructor.DEVICE + (switchValue('footerSlot', sw) && slotNo ? ' ' + t('窓 {n}', {n: slotNo}) : ''));
+  else if (switchValue('footerSlot', sw) && slotNo) lane.push(t('窓 {n}', {n: slotNo}));
+  if (switchValue('footerCwd', sw) && ctrl.agent.cwd) lane.push(path.basename(ctrl.agent.cwd));
+  if (switchValue('footerName', sw)) lane.push(ctrl.museName);
+  if (switchValue('footerSession', sw) && ctrl.agent.session?.turns && ctrl.agent.client?.status !== 'demo') lane.push(ctrl.agent.session.id.slice(0, 8));
+  if (switchValue('footerVersion', sw)) lane.push('v' + ctrl.version);
+  if (switchValue('footerClock', sw)) { const d = new Date(); lane.push(d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0')); }
   // One row at any width: on a narrow terminal both halves wrapped to two lines each. The
   // "shift+tab" hint goes first, then the status lane is cut at its end (the dot and the
   // warnings stay in front of it).
@@ -1032,9 +1149,9 @@ function AgentCards({list, words, budget}) {
     ...shown.map(x => {
       const working = x.state === 'working', mark = working ? c.accent(SPIN[(n + x.tag.length) % SPIN.length]) : x.state === 'done' ? c.green('✓') : x.state === 'stopped' ? c.yellow('■') : c.red('✗');
       const last = String(x.text || '').trim().split('\n').pop() || '';
-      const what = working ? (x.lastTool ? c.gray(x.lastTool) : c.gray(words?.[x.tag] ? words[x.tag] + '…' : spinnerWord(THINKING_WORDS, x.started))) : c.faint(x.state === 'done' ? t('完了') : x.state === 'stopped' ? t('停止') : t('失敗'));
+      const what = working ? (x.lastTool ? c.gray(oneLine(x.lastTool)) : c.gray(words?.[x.tag] ? words[x.tag] + '…' : spinnerWord(THINKING_WORDS, x.started))) : c.faint(x.state === 'done' ? t('完了') : x.state === 'stopped' ? t('停止') : t('失敗'));
       return h(Box, {key: x.tag, flexDirection: 'column'},
-        h(Line, null, mark + ' ' + c.bold(x.tag) + c.faint(' ' + (x.type || '')) + ' ' + x.title + c.faint('  ' + elapsed((working ? Date.now() : x.ended) - x.started)) + '  ' + what),
+        h(Line, null, mark + ' ' + c.bold(x.tag) + c.faint(' ' + (x.type || '')) + ' ' + oneLine(x.title) + c.faint('  ' + elapsed((working ? Date.now() : x.ended) - x.started)) + '  ' + what),
         working && last && !compact ? h(Line, {color: DIM}, '   ' + last) : null);
     }),
     ...(list.length > shown.length ? [h(Text, {key: 'more', color: DIM}, t('… ほか {n} 件（/agents で一覧）', {n: list.length - shown.length}))] : []));
@@ -1076,7 +1193,7 @@ function Live({s, ctrl, W, rows}) {
     h(AddScreen, {f: s.addFlow, W}),
     s.approval ? h(Approval, {a: s.approval, ctrl, W}) : s.menu ? h(Menu, {m: s.menu, W}) : h(Prompt, {s, W}),
     h(Footer, {s, ctrl, W}));
-  const preview = ctrl.previewRow(), todos = s.todos || [], open = todos.filter(t => t.status !== 'completed');
+  const preview = ctrl.previewRow(), todos = s.todos || [], open = todos.filter(t => t?.status !== 'completed');
   // Wave 14: the live area as a whole has a terminal-row budget. Each part
   // used to cap itself against the full terminal height (preview rows-16,
   // agent cards rows-20, the composer rows-14), so a stack of them — a
@@ -1087,7 +1204,7 @@ function Live({s, ctrl, W, rows}) {
   // footer included: the stream preview gives way first, then the todos,
   // then the agent cards.
   const termRows = Math.max(1, rows || process.stdout.rows || 30);
-  const overlay = !!(s.approval || s.question || s.menu || s.limitInput);
+  const overlay = !!(s.approval || s.question || s.menu || s.limitInput || s.panel);
   const agentList = (s.agents || []).filter(x => x.state === 'working' || Date.now() - x.ended < 8000);
   let fixed = 0;
   if (!s.approval) {
@@ -1100,7 +1217,7 @@ function Live({s, ctrl, W, rows}) {
   let spare;
   if (s.approval) spare = Math.min(3, Math.max(0, termRows - (8 + (s.approval.options?.length || 0) + (s.question ? 1 : 0)) - 10));
   else if (s.question) spare = Math.max(0, termRows - fixed - (12 + ((s.question.questions?.[s.question.tab]?.options?.length) || 0)));
-  else if (s.menu) spare = Math.max(0, termRows - fixed - 17);
+  else if (s.menu || s.panel) spare = Math.max(0, termRows - fixed - 17);
   else if (s.limitInput) spare = Math.max(0, termRows - fixed - 6);
   else {
     const slashList = s.text?.startsWith('/') && !s.text.includes(' ');
@@ -1112,6 +1229,9 @@ function Live({s, ctrl, W, rows}) {
   const todoBudget = Math.min(open.length && todos.length && !s.approval ? 1 + Math.min(todos.length, 8) + (todos.length > 8 ? 1 : 0) : 0, rest); rest -= todoBudget;
   let todoShown = Math.min(8, todos.length);
   while (todoShown > 0 && 1 + todoShown + (todoShown < todos.length ? 1 : 0) > todoBudget) todoShown--;
+  // The thinking still being written gives way after the cards and todos (it and the stream
+  // preview do not show at once: a thought closes before the reply text starts).
+  const thinkLines = s.busy && !s.running && !s.approval ? thinkingTailLines(s, W, rest) : []; rest -= thinkLines.length;
   const pvRowRows = preview?.row ? Math.min(termRows, Math.max(1, Math.ceil((width(preview.row.prefix || '') + width(preview.row.text || '')) / Math.max(1, W)))) : 0;
   const pvTableNatural = Math.min(preview?.table?.length || 0, Math.max(4, termRows - 16));
   const previewBudget = s.approval ? 0 : Math.min(pvTableNatural + pvRowRows, rest);
@@ -1138,6 +1258,8 @@ function Live({s, ctrl, W, rows}) {
     pvHidden > 0 ? h(Text, {key: 'pvnote', wrap: 'truncate-end'}, ' ' + c.faint(t(' … ほか {n} 文字', {n: pvHidden}))) : null,
     s.bangRunning && !s.approval ? h(Running, {r: s.bangRunning}) : null,
     s.running && !s.approval ? h(Running, {r: s.running}) : null,
+    // The thinking still being written, whole (fs: live/thinking-tail.mjs, the same strings).
+    ...thinkLines.map((l, i) => h(Text, {key: 'tt' + i, wrap: 'truncate-end'}, l)),
     s.busy && !s.running && !s.approval ? h(Working, {s, W}) : null,
     s.busy && s.focus?.status === 'running' && !s.approval ? h(Text, {color: DIM}, t('Focus {round}/{max} · 根拠あり {met}/{total}', {round: s.focus.round, max: s.focus.maxRounds, met: (s.focus.criteria || []).filter(c => c.status === 'met').length, total: (s.focus.criteria || []).length})) : null,
     // The queue line names each item's first line and says when an item has more lines;
@@ -1149,7 +1271,7 @@ function Live({s, ctrl, W, rows}) {
     // hid exactly the tail of a long plan (first B8).
     todos.length && open.length && !s.approval && todoBudget >= 2 ? h(Box, {flexDirection: 'column', marginTop: 1}, ...todos.slice(0, todoShown).map((td, i) => h(Text, {key: i, wrap: 'truncate-end'}, '  ' + todoLine(td))), ...(todoShown < todos.length ? [h(Text, {key: 'more', color: DIM}, t('  … ほか {n} 件', {n: todos.length - todoShown}) + ' (/todos)')] : [])) : null,
     h(AgentCards, {words: s.agentWords, list: agentList, budget: agentBudget}),
-    s.approval || s.question || s.menu || s.limitInput ? null : h(Chips, {list: s.attachments, W}),
+    s.approval || s.question || s.menu || s.limitInput || s.panel ? null : h(Chips, {list: s.attachments, W}),
     // Wave 14: an approval landing over the question picker takes the keys
     // and the screen (approval first, as before), but the picker must not
     // vanish in silence: one line under the approval says it is waiting.
@@ -1158,8 +1280,8 @@ function Live({s, ctrl, W, rows}) {
       h(Prompt, {s: {...s, text: s.limitInput.text, pos: s.limitInput.text.length, busy: false, reasonFor: null}, W}),
       // A flash (a validation error) keeps the enter/esc keys beside it: with the flash
       // alone the way to confirm or go back vanished (deep r3 R19).
-      h(Text, {color: DIM}, s.flash ? s.flash + ' · ' + t('enter で確定 · esc で戻る') : (s.limitInput.hint || t('0 は無制限')) + ' · ' + t('enter で確定 · esc で戻る'))) : h(Prompt, {s, W}),
-    s.approval || s.question || s.menu || s.limitInput ? null : h(Footer, {s, ctrl, W}));
+      h(Text, {color: DIM}, s.flash ? s.flash + ' · ' + t('enter で確定 · esc で戻る') : (s.limitInput.hint || t('0 は無制限')) + ' · ' + t('enter で確定 · esc で戻る'))) : s.panel ? h(Panel, {p: s.panel, W}) : h(Prompt, {s, W}),
+    s.approval || s.question || s.menu || s.limitInput || s.panel ? null : h(Footer, {s, ctrl, W}));
 }
 
 const RESIZE_SETTLE_MS = 150; // a drag sends many sizes; redraw once it stops

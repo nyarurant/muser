@@ -323,3 +323,53 @@ test('setup-flow onboard: an outside ui reaches register; without one, register 
   assert.ok(got && got !== mine, 'a default ui is built');
   for (const k of ['info', 'note', 'ask', 'confirm', 'pick', 'busy']) assert.equal(typeof got[k], 'function', 'clack ui has ' + k);
 });
+
+test('setup-flow: an error that names its kind and a page hands both to the window; a non-https page is dropped', async () => {
+  const run = async url => {
+    const flow = new SetupFlow({
+      needs: async () => ({login: false, device: true}),
+      login: async () => {},
+      register: async () => { throw Object.assign(new Error('tokens used up'), {code: 'sdk-token-limit', url}); },
+    });
+    await flow.start();
+    return flow.state();
+  };
+  let st = await run('https://gadgets.muse.ai/settings/sdk-tokens');
+  assert.equal(st.phase, 'error');
+  assert.equal(st.error, 'tokens used up');
+  assert.equal(st.errorCode, 'sdk-token-limit');
+  assert.equal(st.errorUrl, 'https://gadgets.muse.ai/settings/sdk-tokens');
+  st = await run('javascript:alert(1)');
+  assert.equal(st.errorCode, 'sdk-token-limit');
+  assert.equal(st.errorUrl, null);
+});
+
+test('setup-flow: an unreadable stored file can be set aside from the window (fix), then the setup runs again', async () => {
+  let fail = true;
+  const set = [];
+  const flow = new SetupFlow({
+    needs: async () => { if (fail) throw Object.assign(new Error('暗号化ファイル web.enc を読み込めませんでした。'), {code: 'store-unreadable', storeName: 'web.enc'}); return {login: false, device: false}; },
+    login: async () => {},
+    register: async () => {},
+  });
+  await flow.start();
+  let st = flow.state();
+  assert.equal(st.phase, 'error');
+  assert.equal(st.errorCode, 'store-unreadable');
+  assert.equal(st.errorFix, true, 'the window learns a fix exists');
+  assert.equal(JSON.stringify(st).includes('web.enc"'), false, 'the stored file name itself is not sent as a field');
+  assert.deepEqual(flow.fix({quarantine: name => set.push(name)}), {ok: true});
+  assert.deepEqual(set, ['web.enc']);
+  assert.equal(flow.state().phase, 'idle');
+  assert.throws(() => flow.fix({quarantine: () => {}}), e => e.status === 409, 'no second fix without an error');
+  fail = false;
+  await flow.start();
+  assert.equal(flow.state().phase, 'done');
+});
+
+test('setup-flow: an error that names no file offers no fix', async () => {
+  const flow = new SetupFlow({needs: async () => ({login: false, device: true}), login: async () => {}, register: async () => { throw new Error('plain'); }});
+  await flow.start();
+  assert.equal(flow.state().errorFix, false);
+  assert.throws(() => flow.fix({quarantine: () => {}}), e => e.status === 409);
+});

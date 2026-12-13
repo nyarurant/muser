@@ -74,6 +74,35 @@ test('w15 search: snippet is collapsed, control-free and cut to about 60 code po
   assert.ok(snip.includes('NeedleLong')); assert.ok([...snip].length <= 60, 'code points: ' + [...snip].length);
   assert.ok(!/[\x00-\x1f\x7f-\x9f\u202a-\u202e]/.test(snip), 'no control/bidi in snippet'); assert.ok(!/  /.test(snip), 'whitespace collapsed');
 });
+test('w15 search: a composed query finds decomposed Japanese inside the preview, without changing the transcript', async () => {
+  resetStore();
+  const id = 's-dakuten', needle = 'ゲーム設定';
+  make(id, {title: 'plain'});
+  turn(id, '前'.repeat(100) + needle.normalize('NFD') + '後'.repeat(100));
+  const before = fs.readFileSync(sessions.transcriptFile(id));
+  assert.ok(before.toString().includes(needle.normalize('NFD')));
+  for (const hits of [sessions.search(needle), await sessions.searchAsync(needle)]) {
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].matchedIn, 'body');
+    assert.ok(hits[0].snippet.includes(needle), hits[0].snippet);
+    assert.equal([...hits[0].snippet].length, 60);
+  }
+  assert.deepEqual(fs.readFileSync(sessions.transcriptFile(id)), before);
+});
+test('w15 search: visible previews keep ordinary mixed-case and CJK text and locate a joined emoji', async () => {
+  resetStore();
+  make('s-display', {title: 'plain'});
+  turn('s-display', 'ask', 'X'.repeat(100) + 'MixedCase 日本語 👩‍💻' + 'Y'.repeat(100));
+  // Only the preview drops the joiner. It must not broaden the search.
+  assert.deepEqual(sessions.search('👩💻'), []);
+  assert.deepEqual(await sessions.searchAsync('👩💻'), []);
+  for (const query of ['mixedcase', '日本語', '👩‍💻']) {
+    for (const hits of [sessions.search(query), await sessions.searchAsync(query)]) {
+      assert.equal(hits.length, 1);
+      assert.ok(hits[0].snippet.includes('MixedCase 日本語 👩💻'), hits[0].snippet);
+    }
+  }
+});
 test('w15 search: a truncation-marker line does NOT match, a real turn after it still does', () => {
   resetStore();
   make('s-mark-1', {title: 'unrelated'});

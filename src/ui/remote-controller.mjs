@@ -11,6 +11,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {createMd, tableRows} from './md.mjs';
 import {stripControls} from './sanitize.mjs';
+import {menuVisible, menuCursor, menuStep, menuNumber, menuFilterKey, withFilter, menuRows, menuMoveRow, menuToggleGroup, menuCurrentRow, initCollapsible, afterFilter} from './menu-filter.mjs';
+import {panelStep, panelFirst, panelPage} from './panel.mjs';
 const require = createRequire(import.meta.url);
 const clip = require('../clipboard.js');
 const mention = require('../mentions.js');
@@ -62,6 +64,7 @@ function loadHistory() { return readHistoryDisk() || []; }
 // exclusively; a holder lives for milliseconds, so a lock older than 10 s is
 // a crash leftover and is broken. When no lock can be had within a second
 // the save still goes ahead unlocked rather than losing the entry outright.
+const HIST_WAIT_CELL = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
 function acquireHistoryLock() {
   const file = historyFile(), lock = file + '.lock';
   try { fs.mkdirSync(path.dirname(file), {recursive: true}); } catch { return null; }
@@ -74,7 +77,7 @@ function acquireHistoryLock() {
       if (!e || e.code !== 'EEXIST') return null;
       try { if (Date.now() - fs.statSync(lock).mtimeMs > 10000) { fs.unlinkSync(lock); continue; } } catch { continue; }
       if (Date.now() >= deadline) return null;
-      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); } catch { return null; }
+      try { if (HIST_WAIT_CELL) Atomics.wait(HIST_WAIT_CELL, 0, 0, 10); else return null; } catch { return null; }
     }
   }
 }
@@ -102,8 +105,37 @@ const deviceName = () => os.hostname() + ' CLI (muser)'; // src/agent.js's DEVIC
 // skin-tone modifier or a combining kana (c8 #9). Falls back to code points
 // where Intl.Segmenter is absent.
 const graphemeSegmenter = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, {granularity: 'grapheme'}) : null;
-function lastClusterLen(s) { if (!graphemeSegmenter) return [...s].pop()?.length || 0; let n = 0; for (const g of graphemeSegmenter.segment(s)) n = g.segment.length; return n; }
-function firstClusterLen(s) { if (!graphemeSegmenter) return [...s][0]?.length || 0; for (const g of graphemeSegmenter.segment(s)) return g.segment.length; return 0; }
+const isSimpleAscii = u => u >= 0x20 && u <= 0x7e;
+function lastClusterLenAt(text, pos) {
+  if (pos <= 0) return 0;
+  const u = text.charCodeAt(pos - 1);
+  if (isSimpleAscii(u) && (pos === 1 || isSimpleAscii(text.charCodeAt(pos - 2)) || text.charCodeAt(pos - 2) === 10)) return 1;
+  if (u === 10 && (pos === 1 || text.charCodeAt(pos - 2) !== 13)) return 1;
+  let from = Math.max(0, pos - 64);
+  if (from > 0) {
+    while (from > 0 && !isSimpleAscii(text.charCodeAt(from)) && text.charCodeAt(from) !== 10) from--;
+  }
+  const slice = text.slice(from, pos);
+  if (!graphemeSegmenter) return [...slice].pop()?.length || 0;
+  let n = 0; for (const g of graphemeSegmenter.segment(slice)) n = g.segment.length;
+  return n;
+}
+function firstClusterLenAt(text, pos) {
+  if (pos >= text.length) return 0;
+  const u = text.charCodeAt(pos);
+  if (isSimpleAscii(u) && (pos + 1 >= text.length || isSimpleAscii(text.charCodeAt(pos + 1)) || text.charCodeAt(pos + 1) === 10)) return 1;
+  if (u === 10) return 1;
+  let to = Math.min(text.length, pos + 64);
+  if (to < text.length) {
+    while (to < text.length && !isSimpleAscii(text.charCodeAt(to)) && text.charCodeAt(to) !== 10) to++;
+  }
+  const slice = text.slice(pos, to);
+  if (!graphemeSegmenter) return [...slice][0]?.length || 0;
+  for (const g of graphemeSegmenter.segment(slice)) return g.segment.length;
+  return 0;
+}
+function lastClusterLen(s) { return lastClusterLenAt(s, s.length); }
+function firstClusterLen(s) { return firstClusterLenAt(s, 0); }
 function clusterCount(s) { if (!graphemeSegmenter) return [...s].length; let n = 0; for (const g of graphemeSegmenter.segment(s)) n++; return n; }
 function offsetAtClusterCol(s, col) { if (!graphemeSegmenter) return [...s].slice(0, col).join('').length; let n = 0, off = 0; for (const g of graphemeSegmenter.segment(s)) { if (n >= col) break; n++; off += g.segment.length; } return off; }
 // A menu's identity, the fingerprint applySnapshot already used for #68:
@@ -139,9 +171,12 @@ const isUnconfirmed = x => !!x && (x.unconfirmed === true || x.code === 'UNCONFI
 const MAX_INPUT = 1000000; // the local Controller's cap, for the picker's typed answers
 
 export class RemoteController {
-  constructor({client, sessionId, version, onExit, onReload}) {
+  // reattach(sessionId): after the Server restarted, open this conversation there again —
+  // or, when the old Server never saved it (nothing was sent yet), a new one in its place.
+  // Answers the conversation id to follow, or null.
+  constructor({client, sessionId, version, onExit, onReload, reattach}) {
     if (!client) throw new Error('RemoteController needs a client (src/server/client.js)');
-    this.client = client; this.sessionId = sessionId; this.version = version;
+    this.client = client; this.sessionId = sessionId; this.version = version; this.reattach = reattach;
     this.onExit = onExit || (() => {}); this.onReload = onReload;
     this.listeners = new Set();
     this.outputs = []; // the server owns tool outputs; ctrl+o fetches them via /outputs (showLatestOutput)
@@ -164,13 +199,13 @@ export class RemoteController {
       entries: [],
       stream: null, running: null, bangRunning: null, busy: false, turnStart: 0, status: '', activity: '', museRunning: '',
       spinnerWord: null, agentWords: {},
-      approval: null, reasonFor: null, promptFor: null, question: null, addFlow: null, menu: null, limitInput: null,
+      approval: null, reasonFor: null, promptFor: null, question: null, addFlow: null, menu: null, limitInput: null, panel: null,
       todos: [], flash: '', deviceOk: false, loginNeeded: false,
       account: null, accountReserved: null,
       text: '', pos: 0, mode: 'default', clearCount: 0, attachments: [], agents: [], shells: [], queue: [],
       focus: null, plan: null, update: null, approvalQueue: 0, linkDown: false,
     };
-    this.history = loadHistory(); this.hIndex = -1; this.draft = ''; this.exitArmed = {key: null, at: 0}; this.escArmed = 0;
+    this.history = loadHistory(); this.hIndex = -1; this.draft = ''; this.histEdits = {}; this.exitArmed = {key: null, at: 0}; this.escArmed = 0;
     this.tabState = null; this.atPick = {key: null, idx: 0}; this.slashPick = {key: null, idx: 0};
     this.dollarPick = {key: null, idx: 0}; this.dollarDismissed = null; this._skillCache = null; // $skill completion, the local Controller's fields
     this.pasting = false; // one clipboard read at a time (the local Controller's double-paste guard)
@@ -194,6 +229,18 @@ export class RemoteController {
   trace(what) { (this.trail ||= []).push([Date.now(), what]); if (this.trail.length > 400) this.trail.splice(0, 100); }
   flash(msg, ms = 2500) { this._flashSource = 'local'; this.set({flash: msg}); clearTimeout(this.flashTimer); this.flashTimer = setTimeout(() => { this._flashSource = null; this.set({flash: ''}); }, ms); this.flashTimer.unref?.(); }
   setText(text, pos = text.length) { this.set({text, pos}); }
+  // Keep edits to recalled prompts in memory, like the local Controller.
+  // An arrow past the newest entry returns the original draft, not a blank input.
+  stepHistory(up) {
+    if (!this.history.length || (!up && this.hIndex < 0)) return;
+    if (this.hIndex < 0) this.draft = this.s.text;
+    else if (this.s.text === this.history[this.hIndex]) delete this.histEdits[this.hIndex];
+    else this.histEdits[this.hIndex] = this.s.text;
+    if (up) this.hIndex = this.hIndex < 0 ? this.history.length - 1 : Math.max(0, this.hIndex - 1);
+    else this.hIndex++;
+    if (this.hIndex >= this.history.length) { this.hIndex = -1; return this.setText(this.draft); }
+    return this.setText(this.histEdits[this.hIndex] ?? this.history[this.hIndex]);
+  }
   insert(text) {
     const {text: cur, pos} = this.s;
     // serverfirst-debug R13: the composer insert honours the same
@@ -253,6 +300,7 @@ export class RemoteController {
       this._closeEvents = this.client.events(this.sessionId, {
         onEvent: ev => this.handleEvent(ev),
         onClose: () => this.handleLinkClose(),
+        onMissing: () => this.reopenAfterRestart(),
       });
     } catch (e) { this._started = false; throw e; }
     return this;
@@ -266,6 +314,18 @@ export class RemoteController {
   }
   close() { this.stop(); }
 
+  // The stream found a restarted Server without this conversation open (client.js
+  // onMissing): open it there again and follow it (its first frames re-seed the screen).
+  async reopenAfterRestart() {
+    if (this._stopped || typeof this.reattach !== 'function') return null;
+    const id = await this.reattach(this.sessionId);
+    if (!id || this._stopped) return null;
+    if (id !== this.sessionId) {
+      this.sessionId = id;
+      this.pinNote?.([t('Muser Server が起動し直し、前の会話は保存前だったため、新しい会話にしました。')]);
+    }
+    return this.base() + '/events';
+  }
   handleLinkClose() {
     if (this._stopped || this._linkTimer) return;
     this._linkTimer = setTimeout(() => {
@@ -357,12 +417,36 @@ export class RemoteController {
         this._reasonDraft = null;
       } else patch.reasonFor = rf;
     }
+    // A panel (src/ui/panel.mjs): the server's content, this window's selection and scroll.
+    if (snap.panel !== undefined) {
+      const p = snap.panel, prev = this.s.panel;
+      if (!p) patch.panel = null;
+      else if (prev && prev.id === p.id) {
+        const key = prev.rows?.[prev.index]?.key, at = key != null ? (p.rows || []).findIndex(r => r.key === key) : -1;
+        patch.panel = panelFirst({...p, index: at >= 0 ? at : (p.index ?? -1), scroll: prev.scroll || 0});
+      } else patch.panel = panelFirst({index: -1, scroll: 0, ...p});
+    }
     if (snap.menu !== undefined) {
       const m = snap.menu, prev = this.s.menu;
       // #68: title + option count took a different menu for the same one; the
       // options' labels and values are part of the identity now.
-      const same = !!prev && !!m && menuFp(prev) === menuFp(m);
+      const same = !!prev && !!m && prev.id === m.id && menuFp(prev) === menuFp(m);
+      if (!same && this.menuBuf) { this.menuBuf = ''; clearTimeout(this.menuTimer); }
       patch.menu = m ? {...m, options: m.options || [], index: same ? prev.index : (m.index ?? 0)} : null;
+      // The type-to-filter text is this window's own (menu-filter.mjs): it survives the state
+      // frames that re-send the same menu, and a pick that reopens it (/settings) within a moment.
+      if (patch.menu?.filterable || patch.menu?.collapsible) {
+        const memo = this._menuFilterMemo;
+        const fresh = !same && memo && memo.title === m.title && Date.now() - memo.at < 3000;
+        if (!same) this._menuFilterMemo = null;
+        if (same) {
+          // The same menu re-sent: this window's filter, open groups and heading cursor stay.
+          patch.menu = {...patch.menu, filter: prev.filter, openGroups: prev.openGroups, groupCursor: prev.groupCursor};
+        } else {
+          patch.menu = initCollapsible(patch.menu, fresh ? memo : null);
+          if (fresh && memo.filter) patch.menu = withFilter(patch.menu, memo.filter);
+        }
+      }
     }
     if (snap.limitInput !== undefined) {
       const li = snap.limitInput, prev = this.s.limitInput;
@@ -395,6 +479,8 @@ export class RemoteController {
       if (snap[key] !== undefined) patch[key] = snap[key];
     }
     if (snap.account !== undefined) patch.account = snap.account;
+    if (snap.provider !== undefined) patch.provider = snap.provider || null;
+    if (snap.context !== undefined) patch.context = snap.context || null;
     // c8 #10: these three were constructor nulls that no snapshot ever
     // wrote, so the account-add screen, the prompt placeholder and the
     // footer's reserved-account lane could never appear in a remote
@@ -406,21 +492,29 @@ export class RemoteController {
     if (snap.mode != null) { patch.mode = snap.mode; this.agent.mode = snap.mode; }
     if (snap.update !== undefined) patch.update = snap.update;
     // The agent facade and Muse's name.
-    if (typeof snap.cwd === 'string' && snap.cwd) this.agent.cwd = snap.cwd;
-    if (snap.session) this.agent.session = {id: snap.session.id ?? this.agent.session.id, turns: snap.session.turns ?? this.agent.session.turns, title: snap.session.title ?? this.agent.session.title ?? ''};
+    let facadeChanged = false;
+    if (typeof snap.cwd === 'string' && snap.cwd && snap.cwd !== this.agent.cwd) { this.agent.cwd = snap.cwd; facadeChanged = true; }
+    if (snap.session) {
+      const nextId = snap.session.id ?? this.agent.session.id, nextTurns = snap.session.turns ?? this.agent.session.turns, nextTitle = snap.session.title ?? this.agent.session.title ?? '';
+      if (nextId !== this.agent.session.id || nextTurns !== this.agent.session.turns || nextTitle !== this.agent.session.title) {
+        this.agent.session = {id: nextId, turns: nextTurns, title: nextTitle};
+        facadeChanged = true;
+      }
+    }
     const clientStatus = snap.clientStatus ?? snap.client?.status;
-    if (clientStatus != null) this.agent.client = {...this.agent.client, status: clientStatus};
+    if (clientStatus != null && clientStatus !== this.agent.client?.status) { this.agent.client = {...this.agent.client, status: clientStatus}; facadeChanged = true; }
     if (device) {
-      this.agent.device = {...this.agent.device, connected: !!device.connected};
-      if (device.name) this.agent.constructor = {DEVICE: device.name};
-      if (device.slot != null) this.agent.nodeSlot = {slot: device.slot};
+      const conn = !!device.connected;
+      if (conn !== this.agent.device?.connected) { this.agent.device = {...this.agent.device, connected: conn}; facadeChanged = true; }
+      if (device.name && device.name !== this.agent.constructor?.DEVICE) { this.agent.constructor = {DEVICE: device.name}; facadeChanged = true; }
+      if (device.slot != null && device.slot !== this.agent.nodeSlot?.slot) { this.agent.nodeSlot = {slot: device.slot}; facadeChanged = true; }
     }
     if (patch.account) { this.agent.accountId = patch.account.id ?? null; this.agent.accountLabel = patch.account.label ?? null; }
-    if (snap.accountId !== undefined) this.agent.accountId = snap.accountId;
-    if (snap.accountLabel !== undefined) this.agent.accountLabel = snap.accountLabel;
+    if (snap.accountId !== undefined && snap.accountId !== this.agent.accountId) { this.agent.accountId = snap.accountId; facadeChanged = true; }
+    if (snap.accountLabel !== undefined && snap.accountLabel !== this.agent.accountLabel) { this.agent.accountLabel = snap.accountLabel; facadeChanged = true; }
     const museName = snap.muse?.name ?? snap.museName;
-    if (typeof museName === 'string' && museName) this.museName = museName;
-    if (Object.keys(patch).length) this.set(patch); else this.set({});
+    if (typeof museName === 'string' && museName && museName !== this.museName) { this.museName = museName; facadeChanged = true; }
+    if (Object.keys(patch).length) this.set(patch); else if (facadeChanged) this.set({});
   }
 
   // ---- server-owned in the local Controller: harmless no-ops here ----
@@ -439,13 +533,18 @@ export class RemoteController {
   // Preview of the unfinished line, the local Controller.previewRow() contract:
   // {row, first} for the view's Live area, null when nothing is streaming.
   previewRow() {
-    const st = this.s.stream; if (!st?.partial && !st?.table?.length) return null;
-    const room = (process.stdout.columns || 100) * Math.max(3, (process.stdout.rows || 30) - 16);
-    const shown = st.partial.length > room ? '…' + st.partial.slice(-room) : st.partial;
+    const st = this.s.stream; if (!st?.partial && !st?.table?.length) { this._pvCache = null; return null; }
     this.md ||= createMd();
+    const cols = process.stdout.columns || 100, rows = process.stdout.rows || 30, fence = this.md.fence;
+    const pc = this._pvCache;
+    if (pc && pc.st === st && pc.cols === cols && pc.rows === rows && pc.fence === fence) return pc.res;
+    const room = cols * Math.max(3, rows - 16);
+    const shown = st.partial.length > room ? '…' + st.partial.slice(-room) : st.partial;
     // The unfinished next row of a held table shows once it is whole (in the table, aligned).
-    const fence = this.md.fence, row = shown && !(st.table?.length && /^\s*\|/.test(shown)) ? this.md.row(shown) : null; this.md.fence = fence;
-    return {row, first: !st.started, table: st.table?.length ? tableRows(st.table) : []};
+    const row = shown && !(st.table?.length && /^\s*\|/.test(shown)) ? this.md.row(shown) : null; this.md.fence = fence;
+    const res = {row, first: !st.started, table: st.table?.length ? tableRows(st.table) : []};
+    this._pvCache = {st, cols, rows, fence, res};
+    return res;
   }
 
   // ---- completion (slash via the server's /complete, @files local) ----
@@ -519,7 +618,8 @@ export class RemoteController {
     const at = mention.fragmentAt(text, pos);
     // All matches, as in the local Controller (deep Part B R4-1), not
     // mention.COMPLETE_LIMIT's first 6.
-    return at ? {at, list: mention.complete(at.fragment, this.agent.cwd, 10000, () => this.set({}))} : null;
+    const onMentionReady = this._onMentionReady || (this._onMentionReady = () => this.set({}));
+    return at ? {at, list: mention.complete(at.fragment, this.agent.cwd, 10000, onMentionReady)} : null;
   }
   applyAtPick(at, pick) {
     const {text, pos} = this.s;
@@ -545,20 +645,26 @@ export class RemoteController {
     }
     const at = mention.fragmentAt(text, pos);
     if (at) {
-      const list = mention.complete(at.fragment, this.agent.cwd, 10000, () => this.set({}));
+      const onMentionReady = this._onMentionReady || (this._onMentionReady = () => this.set({}));
+      const list = mention.complete(at.fragment, this.agent.cwd, 10000, onMentionReady);
       if (!list.length) return;
       const format = pick => { const q = /\s/.test(pick) ? '"' + pick + '"' : pick; return pick.endsWith('/') ? q : q + ' '; };
-      const ins = format(list[0]), nt = text.slice(0, at.start) + ins + text.slice(pos);
-      this.tabState = {kind: 'at', start: at.start, idx: 0, list, format, text: nt, end: at.start + ins.length};
+      const idx = this.atIndex(at.fragment, list.length);
+      const ins = format(list[idx]), nt = text.slice(0, at.start) + ins + text.slice(pos);
+      this.tabState = {kind: 'at', start: at.start, idx, list, format, text: nt, end: at.start + ins.length};
       return this.setText(nt, at.start + ins.length);
     }
     if (text.startsWith('/') && !text.slice(0, pos).includes(' ')) {
       const word = text.slice(0, pos);
-      const list = this.slashList(word).filter(n => n !== word);
+      const matches = this.slashList(word);
+      const list = matches.filter(n => n !== word);
       if (!list.length) return;
+      // The footer includes the exact command; Tab cycles only its longer matches.
+      const pick = word === text ? matches[this.slashIndex(word, matches.length)] : null;
+      const idx = Math.max(0, list.indexOf(pick));
       const format = name => list.length === 1 ? name + ' ' : name;
-      const ins = format(list[0]), nt = ins + text.slice(pos);
-      this.tabState = {kind: 'slash', start: 0, idx: 0, list, format, text: nt, end: ins.length};
+      const ins = format(list[idx]), nt = ins + text.slice(pos);
+      this.tabState = {kind: 'slash', start: 0, idx, list, format, text: nt, end: ins.length};
       return this.setText(nt, ins.length);
     }
   }
@@ -605,6 +711,9 @@ export class RemoteController {
     // An image-only message still needs a text for the wire (the local
     // Controller's own fallback words for the same case).
     const body = {text: trimmed || t('（画像を見てください）')};
+    // This window draws slash-command panels (src/ui/panel.mjs).
+    // Not for an answer to a prompt or a decline reason that merely starts with '/'.
+    if (trimmed.startsWith('/') && !this.s.promptFor && !this.s.reasonFor) body.panels = true;
     if (this.s.attachments.length) body.attachments = [...this.s.attachments];
     const r = this.post(this.base() + '/send', body);
     // #63: the result used to be ignored and the attachments cleared at once,
@@ -875,32 +984,102 @@ export class RemoteController {
   }
   // Answering a menu consumes it at once (deep H5, see submitReason): the
   // buffered digit and its timer go with it, and repeat keys find no menu.
+  // A click on a row of the open menu (the fullscreen screen, src/ui/fs/buttons.mjs): a genre
+  // heading opens or closes, an option is picked as Enter on it would.
+  menuClick(row) {
+    const m = this.s.menu;
+    if (!m || this.s.approval || this.s.question) return;
+    this.menuBuf = ''; clearTimeout(this.menuTimer);
+    if (row?.kind === 'group') return m.collapsible ? this.set({menu: menuToggleGroup(m, row.group)}) : undefined;
+    if (row?.kind !== 'opt' || !m.options?.[row.i]) return;
+    this.set({menu: {...m, index: row.i, groupCursor: null}});
+    return this.menuKey('', {return: true});
+  }
   answerMenu(body) {
     // serverfirst-debug R2: name the menu being answered when the
     // snapshot gave it an id — the server refuses an answer whose menu
     // has since been replaced, instead of applying the pick to the new
     // menu. (Side-page posts are not answers and keep their exact body.)
-    const mid = this.s.menu?.id;
+    const mid = this.s.menu?.id, open = this.s.menu;
+    if (((open?.filterable && open.filter) || open?.collapsible) && body?.index !== undefined) this._menuFilterMemo = {title: open.title, filter: open.filter || '', openGroups: open.openGroups || [], at: Date.now()};
     this.menuBuf = ''; clearTimeout(this.menuTimer); this.set({menu: null});
-    return this.postChecked(this.base() + '/menu', mid != null ? {...body, menuId: mid} : body);
+    const answer = mid != null ? {...body, menuId: mid} : body;
+    // Controller.helpMenu fills its own composer, which is not part of a
+    // snapshot. Mirror only its slash-command rows, not shortcuts or settings.
+    const option = open?.options?.[body?.index], cmd = option?.value;
+    if (mid != null && open.filterable && open.collapsible && typeof cmd === 'string' &&
+        /^\/[a-z]+$/.test(cmd) && option.label === cmd && option.keys === cmd.slice(1) &&
+        (open.title === 'ヘルプ' || open.title === require('../i18n/en.js')['ヘルプ'])) {
+      return this.pickHelpCommand(answer, cmd);
+    }
+    return this.postChecked(this.base() + '/menu', answer);
+  }
+  async pickHelpCommand(answer, cmd) {
+    const id = this.sessionId;
+    const empty = () => {
+      const s = this.s;
+      return !this._stopped && this.sessionId === id && !s.text && !s.attachments.length && !s.menu && !s.panel &&
+        !s.question && !s.approval && !s.limitInput && !s.reasonFor && !s.promptFor && !s.addFlow && !s.linkDown;
+    };
+    // A new menu or an edit (even if erased again) retires this pick.
+    let current = empty();
+    const off = this.subscribe(() => { if (!empty()) current = false; });
+    try {
+      const r = await this.postChecked(this.base() + '/menu', answer);
+      if (current && empty() && r?.status === 200 && r.json?.ok === true && r.json.index === answer.index) this.setText(cmd + ' ');
+      return r;
+    } finally { off(); }
+  }
+  // ---- panels: moved here, closed / acted on through the server (POST .../panel) ----
+  panelKey(input, k) {
+    const p = this.s.panel;
+    if (k.escape || (k.ctrl && input === 'c') || input === 'q') { this.set({panel: null}); return this.post(this.base() + '/panel', {close: true}); }
+    if (k.upArrow) return this.set({panel: panelStep(p, -1)});
+    if (k.downArrow || k.tab) return this.set({panel: panelStep(p, 1)});
+    if (k.pageUp || k.pageDown) return this.set({panel: panelPage(p, k.pageUp ? -1 : 1)});
+    if (k.return || input === '\n') { const a = p.rows?.[p.index]?.action; if (a) { this.set({panel: null}); return this.postChecked(this.base() + '/panel', {action: a}); } }
+  }
+  panelClick(row) {
+    const p = this.s.panel;
+    if (!p || this.s.approval || this.s.question || this.s.menu || !p.rows?.[row]) return;
+    this.set({panel: {...p, index: row, ...(p.id === 'usage' ? {scroll: 0} : {})}});
+    const a = p.rows[row].action;
+    if (a) { this.set({panel: null}); return this.postChecked(this.base() + '/panel', {action: a}); }
   }
   menuKey(input, k) {
     const m = this.s.menu, n = m.options?.length || 0;
     // serverfirst-debug R9: escape / ctrl+c cancel even an option-less
     // menu — they sat below the !n early return and were dead there.
+    // Type-to-filter (menu-filter.mjs): typed text edits this window's filter, and Esc clears
+    // a filter before it closes the menu. The server still gets the pick by its whole-list index.
+    if (m?.filterable) {
+      const f = menuFilterKey(m, input, k);
+      if (f !== null) { this.menuBuf = ''; clearTimeout(this.menuTimer); return this.set({menu: afterFilter(withFilter(m, f))}); }
+      if (k.escape && m.filter) { this.menuBuf = ''; clearTimeout(this.menuTimer); return this.set({menu: afterFilter(withFilter(m, ''))}); }
+    }
     if (k.escape || (k.ctrl && input === 'c')) return this.answerMenu({cancel: true});
     // serverfirst-debug R8: any non-digit key drops a buffered digit —
     // a digit held for a two-digit pick used to outlive keys it was
     // never meant to survive (each branch below cleared it by hand;
     // letters and other keys did not).
-    if (!/^[0-9]$/.test(input)) { this.menuBuf = ''; clearTimeout(this.menuTimer); }
+    const digits = /^[0-9]+$/.test(input);
+    if (!digits) { this.menuBuf = ''; clearTimeout(this.menuTimer); }
     if (!n) return;
     // Browsing cancels a buffered digit (c8 #4): the 400 ms reservation is
     // for the menu as the user left it, not for wherever the highlight
     // has since moved. (Answering — Enter / Esc / a completed digit —
     // already clears it in answerMenu.)
-    if (k.upArrow) { this.menuBuf = ''; clearTimeout(this.menuTimer); return this.set({menu: {...m, index: (m.index + n - 1) % n}}); }
-    if (k.downArrow || k.tab) { this.menuBuf = ''; clearTimeout(this.menuTimer); return this.set({menu: {...m, index: (m.index + 1) % n}}); }
+    if (k.upArrow) { this.menuBuf = ''; clearTimeout(this.menuTimer); return this.set({menu: m.collapsible ? menuMoveRow(m, -1) : {...m, index: menuStep(m, -1)}}); }
+    if (k.downArrow || k.tab) { this.menuBuf = ''; clearTimeout(this.menuTimer); return this.set({menu: m.collapsible ? menuMoveRow(m, 1) : {...m, index: menuStep(m, 1)}}); }
+    // Collapsible groups (this window's own state): → opens, ← closes the group under the cursor.
+    if (m.collapsible && !m.side && (k.leftArrow || k.rightArrow)) {
+      this.menuBuf = ''; clearTimeout(this.menuTimer);
+      const row = menuCurrentRow(m);
+      if (!row || String(m.filter || '').trim()) return;
+      const g = row.kind === 'group' ? row.group : m.options[row.i]?.group || '';
+      return this.set({menu: menuToggleGroup(m, g, !!k.rightArrow)});
+    }
+    const vis = m.collapsible ? menuRows(m).filter(r => r.kind === 'opt').map(r => r.i) : menuVisible(m), vn = vis.length;
     // ← / → turn a menu's side pages (the local Controller's m.side branch:
     // /resume's folder pages). A remote menu has no local side() function —
     // the page turn lives server-side — so the key is forwarded through the
@@ -910,14 +1089,15 @@ export class RemoteController {
     // with no side effect. The local menu is NOT consumed: it is replaced
     // by that snapshot, or stays as it is.
     if (k.leftArrow || k.rightArrow) { this.menuBuf = ''; clearTimeout(this.menuTimer); return this.post(this.base() + '/menu', {key: k.leftArrow ? 'left' : 'right', side: k.leftArrow ? -1 : 1}); }
-    // R11: a batched digit run is replayed digit by digit (a fast
-    // typist or a paste can deliver "12" as one input event).
-    if (/^[0-9]{2,}$/.test(input)) { for (const ch of input) this.menuKey(ch, {}); return; }
-    if (/^[0-9]$/.test(input)) {
-      const buf = (this.menuBuf || '') + input, val = Number(buf);
-      if (val >= 1 && val <= n && (buf.length === 2 || val * 10 > n)) return this.answerMenu({index: val - 1});
-      if (val >= 1 && val * 10 <= n) {
-        this.menuBuf = buf; clearTimeout(this.menuTimer);
+    // One number, even when several digits arrive together: a completed
+    // pick closes this menu, so no later digit may land on another one.
+    if (digits) {
+      const {index, buffer} = menuNumber(vis, (this.menuBuf || '') + input);
+      this.menuBuf = buffer; clearTimeout(this.menuTimer);
+      if (index === -1 && vn < 100) return; // Short menus keep their selection on an unrelated digit.
+      if (index !== -1 && !buffer) return this.answerMenu({index});
+      const next = {...m, index, groupCursor: null};
+      if (buffer) {
         // Judge by fingerprint, not object identity (c8 #4): a state frame
         // re-sends the still-open menu as a NEW object, and the buffered
         // digit must still land on it — but never on a different menu.
@@ -925,13 +1105,20 @@ export class RemoteController {
         // R8: the timer also stands down when another modal has covered
         // the menu meanwhile — the buffered digit must not answer a
         // menu the user is no longer looking at.
-        this.menuTimer = setTimeout(() => { this.menuBuf = ''; if (this.s.menu && menuFp(this.s.menu) === fp && !this.s.approval && !this.s.question && !this.s.limitInput && !this.s.reasonFor) this.answerMenu({index: val - 1}); }, 400); this.menuTimer.unref?.();
-        return this.set({});
+        this.menuTimer = setTimeout(() => { this.menuBuf = ''; if (this.s.menu && this.s.menu.id === m.id && menuFp(this.s.menu) === fp && !this.s.approval && !this.s.question && !this.s.limitInput && !this.s.reasonFor) this.answerMenu({index}); }, 400); this.menuTimer.unref?.();
       }
-      if (buf.length > 1) { this.menuBuf = ''; return this.menuKey(input, k); }
-      return;
+      return this.set({menu: next});
     }
-    if (k.return || input === '\n') return this.answerMenu({index: m.index || 0}); // '\n' confirms too (R10)
+    if (k.return || input === '\n') { // '\n' confirms too (R10)
+      if (m.collapsible) {
+        // Enter on a heading (groupCursor) opens / closes that group; otherwise it picks the
+        // option the cursor is on (a click puts the cursor there first).
+        if (m.groupCursor != null) return this.set({menu: menuToggleGroup(m, m.groupCursor)});
+        if (!menuVisible(m).includes(m.index)) return;
+        return this.answerMenu({index: m.index});
+      }
+      if (!vn || m.index === -1) return; return this.answerMenu({index: menuCursor(m, vis)});
+    }
     if (k.escape || (k.ctrl && input === 'c')) return this.answerMenu({cancel: true});
   }
   limitKey(input, k) {
@@ -1130,6 +1317,7 @@ export class RemoteController {
     // both open the keys went to the modal the user was NOT looking at.
     if (this.s.menu && !this.s.reasonFor) return this.menuKey(input, k);
     if (this.s.limitInput) return this.limitKey(input, k);
+    if (this.s.panel && !this.s.reasonFor) return this.panelKey(input, k);
     if (!k.tab) this.tabState = null;
     const {text, pos} = this.s;
     if (k.ctrl && input === 'c') {
@@ -1205,7 +1393,7 @@ export class RemoteController {
       if (k.shift || k.meta) return this.insert('\n');
       if (text.slice(0, pos).endsWith('\\')) return this.setText(text.slice(0, pos - 1) + '\n' + text.slice(pos), pos);
       const wasReason = !!this.s.reasonFor;
-      this.setText(''); this.hIndex = -1;
+      this.setText(''); this.hIndex = -1; this.histEdits = {}; // a push can shift the history indices
       if (wasReason) return this.submitReason(text); // R7: submitReason restores the stashed draft
       if (!text.trim() && !this.s.attachments.length) return;
       if (this.history[this.history.length - 1] !== text) { this.history.push(text); if (this.history.length > MAX_HISTORY) this.history = this.history.slice(-MAX_HISTORY); saveHistory(this.history); }
@@ -1215,10 +1403,10 @@ export class RemoteController {
     if (input === '\n') return this.insert('\n'); // ctrl+j
     // Deletes and caret moves are one grapheme cluster, not one code
     // point (c8 #9, the local Controller's helpers at the top of file).
-    if (k.backspace) { if (pos) { const n = lastClusterLen(text.slice(0, pos)); this.setText(text.slice(0, pos - n) + text.slice(pos), pos - n); } return; }
-    if (k.delete) { const n = firstClusterLen(text.slice(pos)); if (n) this.setText(text.slice(0, pos) + text.slice(pos + n), pos); return; }
-    if (k.leftArrow) { if (pos) this.set({pos: pos - lastClusterLen(text.slice(0, pos))}); return; }
-    if (k.rightArrow) { const n = firstClusterLen(text.slice(pos)); if (n) this.set({pos: pos + n}); return; }
+    if (k.backspace) { if (pos) { const n = lastClusterLenAt(text, pos); this.setText(text.slice(0, pos - n) + text.slice(pos), pos - n); } return; }
+    if (k.delete) { const n = firstClusterLenAt(text, pos); if (n) this.setText(text.slice(0, pos) + text.slice(pos + n), pos); return; }
+    if (k.leftArrow) { if (pos) this.set({pos: pos - lastClusterLenAt(text, pos)}); return; }
+    if (k.rightArrow) { const n = firstClusterLenAt(text, pos); if (n) this.set({pos: pos + n}); return; }
     if (k.home || (k.ctrl && input === 'a')) return this.set({pos: text.lastIndexOf('\n', pos - 1) + 1});
     if (k.end || (k.ctrl && input === 'e')) { const e = text.indexOf('\n', pos); return this.set({pos: e < 0 ? text.length : e}); }
     if (k.ctrl && input === 'u') return this.setText(text.slice(pos), 0);
@@ -1252,36 +1440,26 @@ export class RemoteController {
     // there — history is single-line only — so a pasted multi-line prompt
     // could not be edited without ←→ through every line.
     if ((k.upArrow || k.downArrow) && text.includes('\n')) {
-      const lineStart = text.lastIndexOf('\n', pos - 1) + 1;
+      // lastIndexOf clamps -1 to 0: a leading blank line really starts at 0.
+      const lineStart = pos ? text.lastIndexOf('\n', pos - 1) + 1 : 0;
       // serverfirst-debug R14: the column is counted in grapheme
       // clusters, not UTF-16 code units — on a line holding an emoji or
       // a combining kana the old arithmetic landed the caret inside a
       // cluster's span on the target line.
       const col = clusterCount(text.slice(lineStart, pos));
       if (k.upArrow) {
-        if (!lineStart) return;
-        const prevEnd = lineStart - 1, prevStart = text.lastIndexOf('\n', prevEnd - 1) + 1;
+        if (!lineStart) return this.hIndex > 0 ? this.stepHistory(true) : undefined;
+        const prevEnd = lineStart - 1, prevStart = prevEnd ? text.lastIndexOf('\n', prevEnd - 1) + 1 : 0;
         const prevLine = text.slice(prevStart, prevEnd);
         return this.set({pos: prevStart + offsetAtClusterCol(prevLine, Math.min(col, clusterCount(prevLine)))});
       }
       const lineEnd = text.indexOf('\n', pos);
-      if (lineEnd < 0) return;
+      if (lineEnd < 0) return this.stepHistory(false);
       const nextStart = lineEnd + 1, nextEnd = text.indexOf('\n', nextStart);
       const nextLine = text.slice(nextStart, nextEnd < 0 ? text.length : nextEnd);
       return this.set({pos: nextStart + offsetAtClusterCol(nextLine, Math.min(col, clusterCount(nextLine)))});
     }
-    if ((k.upArrow || k.downArrow) && !text.includes('\n')) {
-      if (!this.history.length) return;
-      if (k.upArrow) {
-        if (this.hIndex < 0) this.draft = text;
-        this.hIndex = this.hIndex < 0 ? this.history.length - 1 : Math.max(0, this.hIndex - 1);
-        return this.setText(this.history[this.hIndex]);
-      }
-      if (this.hIndex < 0) return;
-      this.hIndex++;
-      if (this.hIndex >= this.history.length) { this.hIndex = -1; return this.setText(this.draft || ''); }
-      return this.setText(this.history[this.hIndex]);
-    }
+    if (k.upArrow || k.downArrow) return this.stepHistory(k.upArrow);
     if (input && !k.ctrl && !k.meta) this.insert(input.replace(/\r\n?/g, '\n'));
   }
 }

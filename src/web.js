@@ -6,6 +6,9 @@ const store = require('./secure-store');
 const {t} = require('./i18n');
 
 const FILE = 'web.enc';
+// Last known SDK-token terms version (gadgets settings bundle, 2026-12-13).
+// Only a starting point: sdkRequest re-reads the current one on a refusal.
+let sdkTermsVersion = '2026-10-02-en'; 
 
 function jarFromCookies(cookies) {
   return cookies.filter(c => /(^|\.)muse\.ai$/.test(c.domain.replace(/^\./, '')))
@@ -131,7 +134,7 @@ async function readJson(r) {
   catch (e) { if (e instanceof SyntaxError && /unexpected end of json input/i.test(e.message || '')) return null; throw e; }
 }
 
-function createWeb(jar, {file = FILE} = {}) {
+function createWeb(jar, {file = FILE, persist = true} = {}) {
   jar ??= loadJar(file);
   async function call(url, {method = 'GET', body, headers = {}, timeout = 12000, cookies = true, signal} = {}) {
     let response;
@@ -154,7 +157,7 @@ function createWeb(jar, {file = FILE} = {}) {
       if (e instanceof TypeError && e.message === 'fetch failed') throw Object.assign(new Error(t('{host} に接続できません。', {host})), {network: true, cause: e});
       throw e;
     }
-    if (cookies && absorb(jar, url, response)) { try { saveJar(jar, file); } catch (e) { warnJarSaveFailure(file, e); } }
+    if (cookies && absorb(jar, url, response) && persist) { try { saveJar(jar, file); } catch (e) { warnJarSaveFailure(file, e); } }
     return response;
   }
   // MuseClient's fetchJson: muse.ai website API with the login cookies.
@@ -165,7 +168,7 @@ function createWeb(jar, {file = FILE} = {}) {
     // Only an auth status means the login lapsed (audit #204): a 429/5xx used to
     // send the user to re-login during what was really an outage.
     if (!r.ok) throw Object.assign(new Error(r.status === 401 || r.status === 403
-      ? t('Muse のログインが必要です。`muser login` を実行してください。')
+      ? t('Muse のログインが必要です（/login でログインし直せます）。')
       : t('Muse に接続できませんでした (HTTP {status})。', {status: r.status})), {status: r.status});
     // A body that is not JSON (a proxy error page served with 200, a truncated reply) used to
     // escape as a bare SyntaxError with no status, so callers that classify by status/network
@@ -191,11 +194,46 @@ function createWeb(jar, {file = FILE} = {}) {
     }
     return result;
   }
-  async function sdkRequest(method, signal) {
-    const r = await call('https://gadgets.muse.ai/api/sdk-tokens', {method, timeout: 20000, signal,
+  // Read the current SDK terms version out of the gadgets settings bundle
+  // (the create call there embeds termsVersion:"..."). Null when the page or
+  // the pattern is gone — the caller then surfaces the original refusal.
+  async function fetchSdkTermsVersion(signal) {
+    const page = await call('https://gadgets.muse.ai/settings/sdk-tokens', {timeout: 15000, signal, headers: {Accept: 'text/html'}});
+    if (!page.ok) return null;
+    const html = await page.text();
+    const srcs = [...html.matchAll(/src="([^"]+\.js[^"]*)"/g)].map(m => new URL(m[1], 'https://gadgets.muse.ai/').toString());
+    for (const src of srcs) {
+      const chunk = await call(src, {timeout: 15000, signal, headers: {Accept: '*/*'}}).catch(() => null);
+      if (!chunk?.ok) continue;
+      const m = /termsVersion:"([^"]+)"/.exec(await chunk.text());
+      if (m) return m[1];
+    }
+    return null;
+  }
+  async function sdkRequest(method, signal) { 
+    // termsVersion: the gadgets settings page's own create call carries it;
+    // without it (or with a stale one after a terms update) the POST answers
+    // 400 {error:"invalid"|"terms_changed"} (measured 2026-12-13). The known
+    // value is only a starting point: on that refusal the current value is
+    // read back out of the settings page's own bundle and the POST retried
+    // once, so a terms update needs no muser release to recover.
+    const post = termsVersion => call('https://gadgets.muse.ai/api/sdk-tokens', {method, timeout: 20000, signal,
       headers: {Origin: 'https://gadgets.muse.ai', 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty'},
-      ...(method === 'POST' ? {body: {label: 'muser CLI'}} : {})});
-    if (!r.ok) throw Object.assign(new Error(t('SDK トークンを準備できませんでした（HTTP {status}）。', {status: r.status})), {status: r.status});
+      ...(method === 'POST' ? {body: {label: 'muser CLI', termsVersion}} : {})});
+    let r = await post(sdkTermsVersion);
+    if (!r.ok && method === 'POST') {
+      let detail = null;
+      try { const j = await r.clone().json(); detail = typeof j?.error === 'string' ? j.error : null; } catch {}
+      if (detail === 'terms_changed' || detail === 'invalid') {
+        const fresh = await fetchSdkTermsVersion(signal).catch(() => null);
+        if (fresh && fresh !== sdkTermsVersion) { sdkTermsVersion = fresh; r = await post(fresh); }
+      }
+    }
+    if (!r.ok) {
+      let detail = null;
+      try { const j = await r.clone().json(); detail = typeof j?.error === 'string' ? j.error : null; } catch {}
+      throw Object.assign(new Error(t('SDK トークンを準備できませんでした（HTTP {status}）。', {status: r.status}) + (detail ? ' ' + detail : '')), {status: r.status, ...(detail ? {serverError: detail} : {})});
+    } 
     // Like fetchJson / nativeRequest above: a non-JSON body (a proxy error page with a 200)
     // escaped as a bare SyntaxError with no status, so the login flow showed a raw parser
     // message. Wrap it, marked as a parse failure and carrying the HTTP status.

@@ -152,3 +152,84 @@ test('sf-ensure: verdict treats a missing protocol as old (5)', () => {
   assert.equal(verdict(info, {pid: 4242}).status, 'protocol');
   assert.equal(verdict(info, liveOk).status, 'ready');
 });
+
+function spawnFixture(t) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'muser-start-recovery-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const lockFile = path.join(dir, 'server.json.spawnlock');
+  let spawns = 0;
+  const start = (extra = {}) => ensureServer({
+    lockFile, readServer: () => spawns ? info : null, probeServer: async () => liveOk,
+    pidAlive: pid => pid === process.pid, spawnServer: () => { spawns++; },
+    timeoutMs: 0, ...extra,
+  });
+  return {fs, lockFile, start, spawns: () => spawns};
+}
+
+test('sf-ensure: recover a truncated spawn lock after the startup grace period, not during its write', async t => {
+  const {fs, lockFile, start, spawns} = spawnFixture(t);
+  fs.writeFileSync(lockFile, '{"pid":');
+  assert.equal((await start()).status, 'failed');
+  assert.equal(spawns(), 0);
+  assert.equal(fs.readFileSync(lockFile, 'utf8'), '{"pid":');
+  const old = new Date(Date.now() - 120000);
+  fs.utimesSync(lockFile, old, old);
+  assert.equal((await start()).status, 'ready');
+  assert.equal(spawns(), 1);
+  assert.equal(fs.existsSync(lockFile), false);
+});
+
+test('sf-ensure: missing metadata is not evidence of a dead writer', async t => {
+  const {fs, lockFile, start, spawns} = spawnFixture(t);
+  for (const content of ['', '{}', JSON.stringify({pid: process.pid})]) {
+    fs.writeFileSync(lockFile, content);
+    await start();
+    assert.equal(spawns(), 0);
+    assert.equal(fs.readFileSync(lockFile, 'utf8'), content);
+  }
+});
+
+test('sf-ensure: releasing the startup lock leaves a successor in place', async t => {
+  const {fs, lockFile, start} = spawnFixture(t);
+  const successor = JSON.stringify({pid: process.pid, at: Date.now(), token: 'next'});
+  const result = await start({spawnServer() {
+    fs.renameSync(lockFile, lockFile + '.old');
+    fs.writeFileSync(lockFile, successor);
+  }});
+  assert.equal(result.status, 'failed');
+  assert.equal(fs.readFileSync(lockFile, 'utf8'), successor);
+});
+
+test('sf-ensure: a different starter winning the stale-lock race keeps its lock', async t => {
+  const {fs, lockFile, start, spawns} = spawnFixture(t);
+  fs.writeFileSync(lockFile, JSON.stringify({pid: 424242, at: 1}));
+  const successor = JSON.stringify({pid: process.pid, at: Date.now()});
+  const rename = fs.renameSync;
+  let swapped = false;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === lockFile && !swapped) {
+      swapped = true;
+      rename(lockFile, lockFile + '.old');
+      fs.writeFileSync(lockFile, successor);
+    }
+    return rename(from, to);
+  });
+  await start();
+  assert.equal(swapped, true);
+  assert.equal(spawns(), 0);
+  assert.equal(fs.readFileSync(lockFile, 'utf8'), successor);
+});
+
+test('sf-ensure: failed metadata writes never spawn unlocked or strand a fresh lock', async t => {
+  const {fs, lockFile, start, spawns} = spawnFixture(t);
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (fd, data, ...args) => {
+    if (typeof fd === 'number' && data.startsWith('{"pid":')) throw new Error('disk full');
+    return write(fd, data, ...args);
+  });
+  await start();
+  assert.equal(spawns(), 0);
+  assert.equal(fs.existsSync(lockFile), false);
+});

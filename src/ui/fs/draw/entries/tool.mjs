@@ -8,7 +8,7 @@
 // child of the column (drawDiff, no marker). Returns null when there is no
 // call record to draw (the caller then falls back to React).
 import {createRequire} from 'node:module';
-import {c, width, hanging, truncateEnd, wrapInk, toolTitle, glyphFor, relPath} from '../primitives.mjs';
+import {c, width, hanging, truncateEnd, wrapInk, toolTitle, glyphFor, relPath, oneLine} from '../primitives.mjs';
 import {drawDiff} from '../diff.mjs';
 const require = createRequire(import.meta.url);
 const {truncate} = require('../../../../tui/term.js');
@@ -47,7 +47,11 @@ export function drawTool(e, ctx) {
   //    indent rule (its basis is the widest child: a Line claims
   //    min(its width, cols), a wrap child its widest measured line).
   // basis = the widest line of the text wrapped at cols (Ink's measure).
-  const basisOf = styled => wrapInk(styled, cols).reduce((m, l) => Math.max(m, width(l)), 0);
+  const basisOf = styled => {
+    const w = width(styled);
+    if (w <= cols && !String(styled).includes('\t')) return w;
+    return wrapInk(styled, cols).reduce((m, l) => Math.max(m, width(l)), 0);
+  };
   const indentFor = basis => Math.round(5 - (Math.max(0, 5 + basis - cols) * 5) / (5 + basis));
   const markAt = left => (left < 5 ? c.faint('  ⎿ ') : MARK);
   const resText = styled => {
@@ -91,7 +95,7 @@ export function drawTool(e, ctx) {
   // The summary is cut at its END (wave 6): keeping the tail (tailText) hid
   // the command's verb — 'npm test' read as '…test' — which is the part that
   // says what the call does. The header Line truncates at cols anyway.
-  const sumShown = truncateEnd(String(call.summary || ''), Math.max(8, W - width(title) - 5));
+  const sumShown = truncateEnd(oneLine(call.summary || ''), Math.max(8, W - width(title) - 5));
   const out = [truncateEnd(mark(glyphFor(call) + ' ') + c.bold(title) + c.gray('(' + sumShown + ')'), cols)];
 
   if (!call.ok) {

@@ -17,15 +17,41 @@
 function holderText(h, t = require('./i18n').t) {
   if (h.kind === 'server') return t('Muser Server（pid {pid}）', {pid: h.pid});
   if (h.kind === 'exec') return t('muser exec（pid {pid}）', {pid: h.pid});
+  if (h.kind === 'conversation') return t('この Server の別の画面（GUI・スマホ・muser の窓）');
   return t('muser の窓（pid {pid}）', {pid: h.pid});
 }
 
 function sameId(a, b) { return !!a && !!b && String(a) === String(b); }
 
+const holderIndexByOpts = new WeakMap();
 /** Standalone windows and running execs that hold [sessionId] (synchronous; no Servers).
  *  [excludePid] is the asker itself. */
-function localHolders(sessionId, {excludePid = process.pid, readWindows, readExecs} = {}) {
+function localHolders(sessionId, opts = {}) {
   if (!sessionId) return [];
+  const {excludePid = process.pid, readWindows, readExecs} = opts;
+  // When callers pass a shared options bag (GuiServer's `once` across 200 sessions),
+  // build a sessionId -> holders Map once so lookups are O(1) instead of O(W + E) per row.
+  if (opts && typeof opts === 'object' && (readWindows || readExecs)) {
+    let byPid = holderIndexByOpts.get(opts);
+    if (!byPid) { byPid = new Map(); holderIndexByOpts.set(opts, byPid); }
+    let idx = byPid.get(excludePid);
+    if (!idx) {
+      idx = new Map();
+      const push = (id, h) => { const k = String(id); let list = idx.get(k); if (!list) { list = []; idx.set(k, list); } list.push(h); };
+      let windows = [];
+      try { windows = (readWindows || (() => require('./window-status').readAll()))(); } catch {}
+      for (const w of windows) if (w && w.pid !== excludePid && w.session?.id) push(w.session.id, {kind: 'window', pid: w.pid, title: w.session?.title || null});
+      let execs = [];
+      try { execs = (readExecs || (() => require('./server/status').execRuns()))(); } catch {}
+      for (const e of execs) {
+        const id = typeof e?.session === 'string' ? e.session : e?.session?.id;
+        if (e && e.pid !== excludePid && id) push(id, {kind: 'exec', pid: e.pid, title: null});
+      }
+      byPid.set(excludePid, idx);
+    }
+    const found = idx.get(String(sessionId));
+    return found ? found.slice() : [];
+  }
   const out = [];
   let windows = [];
   try { windows = (readWindows || (() => require('./window-status').readAll()))(); } catch {}
@@ -44,10 +70,11 @@ async function allHolders(sessionId, {excludePid = process.pid, gatherServers, .
   const out = localHolders(sessionId, {excludePid, ...rest});
   if (!sessionId) return out;
   let servers = [];
-  try { servers = await (gatherServers || (() => require('./server/status').gatherWindowStatus()))(); } catch {}
+  try { servers = await (gatherServers || (() => require('./server/status').gatherWindowStatus({withStates: false})))(); } catch {}
   for (const s of servers || []) {
     if (!s || s.pid === excludePid) continue;
-    if ((s.sessions || []).some(x => sameId(x?.id, sessionId))) out.push({kind: 'server', pid: s.pid, title: null});
+    // storedId: the chat a conversation is on now (a /resume inside it moves it off its id).
+    if ((s.sessions || []).some(x => sameId(x?.storedId || x?.id, sessionId))) out.push({kind: 'server', pid: s.pid, title: null});
   }
   return out;
 }

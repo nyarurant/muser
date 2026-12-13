@@ -51,9 +51,51 @@ function formatTokens(n) {
   }
   return one(Math.round(v / 1e8) / 10) + 'B';
 }
+// A dollar amount: $0 for a reported free request, three decimals under a cent
+// ($0.006), two from there up ($0.42, $3.10). Under a tenth of a cent three decimals
+// would round a real price to $0.000 — reading as free — so the decimals stretch to
+// the first significant digit ($0.0002).
+function formatCost(cost) {
+  if (!(cost > 0)) return '$0';
+  const decimals = cost >= 0.01 ? 2 : Math.min(8, Math.max(3, Math.ceil(-Math.log10(cost))));
+  return '$' + cost.toFixed(decimals);
+}
 // The in/out words go through t(): they were fixed English, so the turn-end
-// line read '130.8k in / 395 out' in the Japanese UI too (wave 7).
-function formatUsage(usage) { return t('{input} 入 / {output} 出', {input: formatTokens(usage?.inputTokens || 0), output: formatTokens(usage?.outputTokens || 0)}); }
+// line read '130.8k in / 395 out' in the Japanese UI too (wave 7). A local model's
+// usage may also carry cachedTokens (the cache-served part of the input) and a numeric
+// cost in dollars: "412.3k 入（キャッシュ 398.9k）/ 2.1k 出 · $0.006". Each shows only
+// when present — a server that reports neither keeps the plain line, and a Muse usage
+// (whose cost is the string from its [usage] line, e.g. 'unavailable') is unchanged.
+// A partial sum says so ("以上"), an estimated cost says "約".
+function formatUsage(usage) {
+  const input = formatTokens(usage?.inputTokens || 0), output = formatTokens(usage?.outputTokens || 0);
+  const hasCached = Number.isFinite(usage?.cachedTokens) && usage.cachedTokens >= 0;
+  const hasCreated = Number.isFinite(usage?.cacheCreatedTokens) && usage.cacheCreatedTokens >= 0;
+  const hasCost = typeof usage?.cost === 'number' && Number.isFinite(usage.cost) && usage.cost >= 0;
+  if (!hasCached && !hasCreated && !hasCost) return t('{input} 入 / {output} 出', {input, output});
+  // partial alone (no word on which sum is short) marks every sum; the specific flags win.
+  const partialOnly = Boolean(usage.partial && !usage.cachedPartial && !usage.cacheCreatedPartial && !usage.costPartial);
+  const cachedPartial = Boolean(usage.cachedPartial || partialOnly);
+  const createdPartial = Boolean(usage.cacheCreatedPartial || partialOnly);
+  const costPartial = Boolean(usage.costPartial || partialOnly);
+  let line = t('{input} 入', {input});
+  const parts = [];
+  if (hasCached) parts.push(cachedPartial ? t('キャッシュ {cached} 以上', {cached: formatTokens(usage.cachedTokens)}) : t('キャッシュ {cached}', {cached: formatTokens(usage.cachedTokens)}));
+  if (hasCreated) {
+    const created = formatTokens(usage.cacheCreatedTokens);
+    parts.push(hasCached
+      ? (createdPartial ? t('作成 {created} 以上', {created}) : t('作成 {created}', {created}))
+      : (createdPartial ? t('キャッシュ作成 {created} 以上', {created}) : t('キャッシュ作成 {created}', {created})));
+  }
+  if (parts.length) line += t('（{parts}）/ ', {parts: parts.join(t('・'))});
+  else line += ' / ';
+  line += t('{output} 出', {output});
+  if (hasCost) {
+    const cost = formatCost(usage.cost);
+    line += ' · ' + (usage.costEstimated && costPartial ? t('約{cost}以上', {cost}) : usage.costEstimated ? t('約{cost}', {cost}) : costPartial ? t('{cost}以上', {cost}) : cost);
+  }
+  return line;
+}
 
 // Wave 16: whether the text before a point ends inside a fenced code block
 // (``` or ~~~), tracked the way splitAttachments in src/core/chat-model.js
@@ -76,16 +118,28 @@ function insideFence(before) {
 // Only a [usage] line at the very END of the text counts: one followed by
 // more text is part of the reply, not a usage line.
 function parse(text) {
-  if (typeof text !== 'string') return null;
-  const m = text.match(USAGE_LINE);
+  if (typeof text !== 'string' || text.length < 8) return null;
+  // O(1) tail pre-check: USAGE_LINE only matches a [usage] line at the very end
+  // (modulo trailing \r/\n). Avoid scanning 50-200 KB of streaming reply text on
+  // every delta when the final non-empty line does not contain [usage].
+  let end = text.length;
+  while (end > 0 && (text.charCodeAt(end - 1) === 10 || text.charCodeAt(end - 1) === 13)) end--;
+  if (end < 8) return null;
+  const lineStart = text.lastIndexOf('\n', end - 1) + 1;
+  const tailFrom = lineStart > 0 ? lineStart - 1 : 0;
+  // Fast reject when the last line does not contain '[' at all.
+  if (text.indexOf('[', lineStart) < 0 || text.indexOf('[', lineStart) >= end) return null;
+  const tail = tailFrom > 0 ? text.slice(tailFrom) : text;
+  const m = tail.match(USAGE_LINE);
   if (!m) return null;
+  const matchIndex = tailFrom + m.index;
   // Wave 16: a [usage] line inside a fenced code block is content, not usage
   // — an example the assistant showed in a ``` or ~~~ block used to be parsed
   // as real usage (its fabricated numbers entered the daily tally) and cut
   // from the stored reply. A bare UNFENCED quoted example remains
   // indistinguishable from a real line and still counts; that limit is not
   // guessed at here.
-  if (insideFence(text.slice(0, m.index))) return null;
+  if (insideFence(text.slice(0, matchIndex))) return null;
   const pairs = {};
   for (const [, k, v] of m[0].matchAll(PAIR)) pairs[k] = unquote(v);
   // A [usage] line with no token key at all is reply content (a sentence about usage, a
@@ -96,7 +150,7 @@ function parse(text) {
   if (pairs.source !== undefined) usage.source = pairs.source;
   if (pairs.cost !== undefined) usage.cost = pairs.cost;
   usage.formatted = formatUsage(usage);
-  return {body: text.slice(0, m.index), usage};
+  return {body: text.slice(0, matchIndex), usage};
 }
 // strip(text): the reply with a trailing [usage] line removed, or the text
 // unchanged when it has none. Non-strings pass through untouched. It goes
@@ -137,4 +191,4 @@ function usageText(usage) {
   return Number.isFinite(usage.inputTokens) || Number.isFinite(usage.outputTokens) ? formatUsage(usage) : String(usage.formatted || '');
 }
 
-module.exports = {parse, strip, formatTokens, formatUsage, usageText, usageFromTranscript, USAGE_LINE};
+module.exports = {parse, strip, formatTokens, formatCost, formatUsage, usageText, usageFromTranscript, USAGE_LINE};

@@ -76,7 +76,16 @@ test('a call that lands on an idle window runs in the window whose turn it is', 
   assert.deepEqual(seen, ['code.glob'], 'and shows up in that window');
 
   y.main.turn = null;
-  assert.match((await z.execute('code.glob', {pattern: '*'}, 30000, 'inv-3')).error, /muser is idle/);
+  Object.assign(z.client, {history: async () => ({chat_events: []}), request: async () => ({session: {status: 'working'}}), subscribeAgent: async () => {}, closeAgentSubscription: () => {}, cancel: async () => {}});
+  // Nothing runs anywhere: Muse started this itself (2026-12-11). The window it reached watches
+  // it as an own-start turn and lets it read, never change anything.
+  const own = await z.execute('code.glob', {pattern: '*'}, 30000, 'inv-3');
+  assert.equal(own.ok, true, JSON.stringify(own));
+  assert.equal(z.main.turn?.ambient, true);
+  assert.match((await z.execute('code.write', {path: 'x.txt', content: 'x'}, 30000, 'inv-5')).error, /started by Muse itself/);
+  z.main.turn.controller.abort();
+  for (let i = 0; i < 100 && z.main.turn; i++) await new Promise(r => setTimeout(r, 20));
+  assert.equal(z.main.turn, null, 'the watch ends when stopped');
   assert.match((await z.execute('code.glob', {pattern: '*'}, 30000, 'inv-4', {forwarded: true})).error, /muser is idle/, 'a handed-over call is never handed on again');
 });
 
@@ -132,4 +141,35 @@ test('a call is not handed to a window on another account', async t => {
   const same = relay(t, dir, () => true, async () => ({ok: true}));
   await ready(same);
   assert.deepEqual(await idle.forward('code.glob', {}, 1000, 'y'), {result: {ok: true}});
+});
+
+// 2026-12-11: a window mid-turn refused an untagged call (a read-only explore agent ran beside
+// main) and handed it to another window mid-turn, which ran it as its own.
+test('a window with a turn of its own never hands a call it could not place to another window', async t => {
+  const dir = tmp(t, 'muser-relay-'), yDir = tmp(t, 'muser-y-'), zDir = tmp(t, 'muser-z-');
+  const y = agent(t, yDir), z = agent(t, zDir);
+  let ranInY = 0;
+  y.relay = relay(t, dir, p => !!y.route(p), async () => { ranInY++; return {ok: true, payload: 'ran in y'}; });
+  z.relay = relay(t, dir, p => !!z.route(p), (c, p, ms, id) => z.execute(c, p, ms, id, {forwarded: true}));
+  await ready(y.relay); await ready(z.relay);
+  y.main.turn = {controller: new AbortController(), toolCalls: 0, log: {tools: [], steps: []}, calls: []};
+  z.main.turn = {controller: new AbortController(), toolCalls: 0, log: {tools: [], steps: []}, calls: []};
+  const explore = {tag: 'a1', main: false, turn: {controller: new AbortController()}, type: {readOnly: true, tools: []}, typeName: 'explore', session: {id: 's-a1'}};
+  z.workers.set('a1', explore);
+  const r = await z.execute('code.write', {path: 'x.txt', content: 'x'}, 30000, 'inv-w');
+  assert.equal(r.ok, false);
+  assert.match(r.error, /Refused: this code\.write call has no agent tag/);
+  assert.equal(ranInY, 0, 'not handed to the other window');
+  const tagged = await z.execute('code.glob', {pattern: '*', agent: 'nobody'}, 30000, 'inv-t');
+  assert.match(tagged.error, /No running task here has the agent tag "nobody"/);
+  assert.equal(ranInY, 0);
+  z.workers.delete('a1');
+});
+
+test('an untagged agent.wait stays main\'s while a read-only agent runs (it changes nothing)', () => {
+  const {routeFor} = require('../src/agent');
+  const main = {tag: 'main', main: true, turn: {}};
+  const explore = {tag: 'a1', main: false, turn: {}, type: {readOnly: true, tools: []}};
+  assert.equal(routeFor([main, explore], {}, 'agent.wait'), main);
+  assert.equal(routeFor([main, explore], {}, 'agent.spawn'), null, 'starting an agent is still refused untagged');
 });

@@ -119,19 +119,54 @@ function wrapperExtras(obj) {
 // Read + parse the index with NO side effects. `salvaged` is true when the file
 // was not a clean session array (unparseable, truncated, or a wrapper object
 // carrying a sessions array) and the entries had to be recovered.
-function readIndex() {
+function indexFileStamp() {
+  try { const st = fs.statSync(FILE, {bigint: true}); return st.ino + ':' + st.size + ':' + st.mtimeNs + ':' + st.ctimeNs; }
+  catch (e) { return e?.code === 'ENOENT' ? 'ENOENT' : null; }
+}
+function ensureIndexDerived(memo) {
+  if (!memo.list) {
+    try { const p = JSON.parse(memo.raw); memo.list = validEntries(Array.isArray(p) ? p : p.sessions).map(cloneEntry); } catch { return false; }
+  }
+  if (!memo.byId) {
+    const byId = new Map();
+    const recentOrder = [];
+    for (let i = 0; i < memo.list.length; i++) {
+      const s = memo.list[i];
+      if (!s) continue;
+      if (typeof s.id === 'string') {
+        let arr = byId.get(s.id);
+        if (!arr) { arr = []; byId.set(s.id, arr); }
+        arr.push(s);
+      }
+      if (!s.parent) recentOrder.push(s);
+    }
+    recentOrder.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+    memo.byId = byId;
+    memo.recentOrder = recentOrder;
+  }
+  return true;
+}
+function readIndexMemo({verifyBytes = false} = {}) {
+  const stamp = !verifyBytes ? indexFileStamp() : null;
+  if (stamp === 'ENOENT') { indexWrapper = null; indexMemo = null; return {list: [], salvaged: false, memo: null}; }
+  if (!verifyBytes && stamp && indexMemo && indexMemo.stamp === stamp && ensureIndexDerived(indexMemo)) {
+    indexWrapper = indexMemo.wrapper ? {...indexMemo.wrapper} : null;
+    return {list: indexMemo.list, salvaged: indexMemo.salvaged, memo: indexMemo};
+  }
   let raw;
   // Only a missing index means "no sessions yet": any other read error (a lock, a permission
   // problem, the path being a folder) is real and must surface, not be read as an empty index
   // that the next write would then replace, wiping the real one.
-  try { raw = fs.readFileSync(FILE, 'utf8'); } catch (e) { if (e?.code === 'ENOENT') { indexWrapper = null; indexMemo = null; return {list: [], salvaged: false}; } throw e; }
+  try { raw = fs.readFileSync(FILE, 'utf8'); } catch (e) { if (e?.code === 'ENOENT') { indexWrapper = null; indexMemo = null; return {list: [], salvaged: false, memo: null}; } throw e; }
+  const postStamp = indexFileStamp();
   // Wave 18 (4): exact-bytes memo hit — no re-parse, no salvage scan.
   if (indexMemo && indexMemo.raw === raw) {
     indexWrapper = indexMemo.wrapper ? {...indexMemo.wrapper} : null;
-    if (!indexMemo.list) { // lazy seed left by write(): parse its known-good bytes once
-      try { const p = JSON.parse(raw); indexMemo.list = validEntries(Array.isArray(p) ? p : p.sessions).map(cloneEntry); } catch { indexMemo = null; }
+    if (ensureIndexDerived(indexMemo)) {
+      if (postStamp && postStamp !== 'ENOENT') indexMemo.stamp = postStamp;
+      return {list: indexMemo.list, salvaged: indexMemo.salvaged, memo: indexMemo};
     }
-    if (indexMemo) return {list: indexMemo.list.map(cloneEntry), salvaged: indexMemo.salvaged};
+    indexMemo = null;
   }
   // Entries that are not sessions (a hand edit left a null) are skipped: one made recent() throw,
   // and with it muser -c, /resume and `muser resume`.
@@ -148,8 +183,13 @@ function readIndex() {
     }
   } catch {}
   if (!res) { indexWrapper = null; res = {list: salvage(raw), salvaged: true}; }
-  indexMemo = {raw, list: res.list.map(cloneEntry), salvaged: res.salvaged, wrapper: indexWrapper ? {...indexWrapper} : null};
-  return res;
+  indexMemo = {raw, stamp: postStamp && postStamp !== 'ENOENT' ? postStamp : null, list: res.list.map(cloneEntry), salvaged: res.salvaged, wrapper: indexWrapper ? {...indexWrapper} : null, byId: null, recentOrder: null};
+  ensureIndexDerived(indexMemo);
+  return {list: indexMemo.list, salvaged: res.salvaged, memo: indexMemo};
+}
+function readIndex() {
+  const r = readIndexMemo({verifyBytes: lockDepth > 0});
+  return {list: r.list.map(cloneEntry), salvaged: r.salvaged};
 }
 // Persist recovered entries as the new index. The corrupt original is moved
 // aside FIRST (its bytes are the only recovery source), so when the rewrite
@@ -207,7 +247,8 @@ function write(list) {
     const serialized = JSON.stringify(payload, null, 1);
     fs.writeFileSync(temp, serialized);
     store.renameRetry(temp, FILE); // fourth M7: a reader holding the file open made the raw rename throw EPERM on Windows and the turn's index update was lost
-    indexMemo = {raw: serialized, list: null, salvaged: false, wrapper: indexWrapper ? {...indexWrapper} : null}; // Wave 18 (4): seed the read memo with the bytes just written
+    const postStamp = indexFileStamp();
+    indexMemo = {raw: serialized, stamp: postStamp && postStamp !== 'ENOENT' ? postStamp : null, list: list.map(cloneEntry), salvaged: false, wrapper: indexWrapper ? {...indexWrapper} : null, byId: null, recentOrder: null}; // Wave 18 (4): seed the read memo with the bytes, stamp and parsed list just written
   } catch (e) { try { fs.unlinkSync(temp); } catch {} throw e; }
 }
 // sessions.json is read, changed and written by every muser window; two windows doing it at the
@@ -223,8 +264,9 @@ function write(list) {
 // the rename); contention sleeps properly (Atomics.wait); failure to acquire throws instead
 // of running unlocked; and release renames the lock aside before checking the token,
 // restoring it if it turned out to be a successor's.
+const WAIT_CELL = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
 function sleepSync(ms) {
-  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+  try { if (WAIT_CELL) Atomics.wait(WAIT_CELL, 0, 0, ms); else throw 0; }
   catch { const end = Date.now() + ms; while (Date.now() < end) {} }
 }
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } }
@@ -363,7 +405,29 @@ function touch(session, text) {
     });
   } catch (e) { session.turns = prev.turns; session.updated = prev.updated; session.title = prev.title; throw e; }
 }
-function recent(cwd) { return allSafe().filter(s => !s.parent && (!cwd || String(s.cwd || '').toLowerCase() === cwd.toLowerCase())).sort((a, b) => (b.updated || 0) - (a.updated || 0)); }
+function recent(cwd, opts) {
+  const limit = opts && Number.isFinite(opts.limit) && opts.limit > 0 ? opts.limit : Infinity;
+  const lowCwd = cwd ? cwd.toLowerCase() : null;
+  let src;
+  try {
+    const r = readIndexMemo({verifyBytes: false});
+    if (r.salvaged) { try { persistSalvaged(r.list.map(cloneEntry)); } catch {} }
+    lastGood = r.list;
+    src = r.memo?.recentOrder;
+  } catch {
+    src = null;
+  }
+  if (src) {
+    const out = [];
+    for (let i = 0; i < src.length && out.length < limit; i++) {
+      const s = src[i];
+      if (!lowCwd || String(s.cwd || '').toLowerCase() === lowCwd) out.push(cloneEntry(s));
+    }
+    return out;
+  }
+  const filtered = allSafe().filter(s => !s.parent && (!lowCwd || String(s.cwd || '').toLowerCase() === lowCwd)).sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  return Number.isFinite(limit) ? filtered.slice(0, limit) : filtered;
+}
 // Deep equality over JSON-shaped data, ignoring keys whose value is
 // undefined (JSON.stringify drops those on write, so they are not a
 // difference the file could ever show).
@@ -393,6 +457,21 @@ function save(session) {
 // Every session whose id is `ref` (exact) or starts with `ref` (prefix).
 function findAll(ref) {
   if (!ref) return [];
+  try {
+    const r = readIndexMemo({verifyBytes: false});
+    if (r.salvaged) { try { persistSalvaged(r.list.map(cloneEntry)); } catch {} }
+    lastGood = r.list;
+    if (r.memo?.byId) {
+      const exact = r.memo.byId.get(ref);
+      if (exact && exact.length) return exact.map(cloneEntry);
+      const out = [];
+      for (let i = 0; i < r.list.length; i++) {
+        const s = r.list[i];
+        if (s && typeof s.id === 'string' && s.id.startsWith(ref)) out.push(cloneEntry(s));
+      }
+      return out;
+    }
+  } catch {}
   const list = allSafe();
   const exact = list.filter(s => s && s.id === ref);
   if (exact.length) return exact;
@@ -456,11 +535,17 @@ function foldWithMap(s) {
 // title strip applied (no control / bidi / zero-width characters survive),
 // cut by code points to about 60 around the match (cutTitle-style slicing,
 // so a surrogate pair is never split).
+// Match in the same display text we slice. Compose e.g. kana + dakuten
+// before foldWithMap walks individual code points, and strip invisible
+// joiners from both sides. The original transcript is never changed.
+function snippetText(text) {
+  return String(text || '').replace(TITLE_STRIP, '').replace(/\s+/g, ' ').trim().normalize('NFC');
+}
 function searchSnippet(text, q) {
-  const collapsed = String(text || '').replace(TITLE_STRIP, '').replace(/\s+/g, ' ').trim();
+  const collapsed = snippetText(text);
   const cps = [...collapsed];
   if (cps.length <= 60) return collapsed;
-  const qCollapsed = q.replace(/\s+/g, ' ');
+  const qCollapsed = snippetText(q);
   const fq = fold(qCollapsed);
   const {folded, map} = foldWithMap(collapsed);
   const idx = fq ? folded.indexOf(fq) : -1;
@@ -486,11 +571,30 @@ function searchSnippet(text, q) {
 // appears literally in the raw line even when the parsed field matches.
 // A line containing a backslash is therefore always parsed, never skipped
 // by the prefilter.
+function matchTranscriptRaw(raw, q, plainQuery) {
+  for (const line of splitTranscriptLines(raw)) {
+    if (!line.trim()) continue;
+    // Plain queries (no backslash/quote/control) appear literally in UTF-8 JSONL unless
+    // the line uses \uXXXX escapes; checking !line.includes('\\u') instead of !line.includes('\\')
+    // avoids JSON.parse on lines that only contain ordinary \n or \" escapes.
+    if (plainQuery ? (!line.includes('\\u') && !fold(line).includes(q)) : (!line.includes('\\') && !fold(line).includes(q))) continue;
+    let turn;
+    try { turn = JSON.parse(line); } catch { continue; }
+    if (!turn || typeof turn !== 'object' || isTruncationMarker(turn)) continue; // Wave 16 (4): marker-ness from the parsed turn, never a raw-line regex
+    turn = normalizeTurn(turn); // Wave 18 (1): a legacy-shaped line matches on its normalised user/reply, like every other reader
+    const user = String(turn.user || ''), reply = String(turn.reply || '');
+    const field = fold(user).includes(q) ? user : fold(reply).includes(q) ? reply : null;
+    if (field === null) continue;
+    return searchSnippet(field, q);
+  }
+  return null;
+}
 function search(query, opts = {}) {
   const q = fold(String(query || '').trim());
   if (!q) return [];
   const limit = opts.limit ?? 20;
   if (!(limit > 0)) return [];
+  const plainQuery = !/[\\"\x00-\x1f]/.test(q);
   const candidates = recent(opts.cwd).filter(s => s && s.turns > 0);
   const hits = [];
   const titleHitSessions = new Set();
@@ -503,19 +607,40 @@ function search(query, opts = {}) {
     if (titleHitSessions.has(s)) continue;
     let raw;
     try { raw = fs.readFileSync(transcriptReadFile(s.id), 'utf8'); } catch { continue; }
-    // Wave 16 (2): the same BOM / CR normalisation as readTranscriptRaw.
-    for (const line of splitTranscriptLines(raw)) {
-      if (!line.trim()) continue;
-      if (!line.includes('\\') && !fold(line).includes(q)) continue; // Wave 16 (5): a backslash line is always parsed
-      let turn;
-      try { turn = JSON.parse(line); } catch { continue; }
-      if (!turn || typeof turn !== 'object' || isTruncationMarker(turn)) continue; // Wave 16 (4): marker-ness from the parsed turn, never a raw-line regex
-      turn = normalizeTurn(turn); // Wave 18 (1): a legacy-shaped line matches on its normalised user/reply, like every other reader
-      const user = String(turn.user || ''), reply = String(turn.reply || '');
-      const field = fold(user).includes(q) ? user : fold(reply).includes(q) ? reply : null;
-      if (field === null) continue;
-      hits.push({session: s, matchedIn: 'body', snippet: searchSnippet(field, q)});
-      break;
+    const snippet = matchTranscriptRaw(raw, q, plainQuery);
+    if (snippet !== null) hits.push({session: s, matchedIn: 'body', snippet});
+  }
+  return hits;
+}
+// Async non-blocking twin of search() for GuiServer (GET /api/sessions?q=...):
+// reads transcripts asynchronously in small batches, yields between files, and
+// stops early if `opts.signal` aborts (client typed another character / closed).
+async function searchAsync(query, opts = {}) {
+  const q = fold(String(query || '').trim());
+  if (!q) return [];
+  const limit = opts.limit ?? 20;
+  if (!(limit > 0)) return [];
+  const signal = opts.signal || null;
+  const plainQuery = !/[\\"\x00-\x1f]/.test(q);
+  const candidates = recent(opts.cwd).filter(s => s && s.turns > 0);
+  const hits = [];
+  const titleHitSessions = new Set();
+  for (const s of candidates) {
+    if (hits.length >= limit) return hits;
+    if (typeof s.title === 'string' && fold(s.title).includes(q)) { hits.push({session: s, matchedIn: 'title', snippet: ''}); titleHitSessions.add(s); }
+  }
+  const rest = candidates.filter(s => !titleHitSessions.has(s));
+  const BATCH = 4;
+  for (let i = 0; i < rest.length && hits.length < limit; i += BATCH) {
+    if (signal?.aborted) break;
+    const slice = rest.slice(i, i + BATCH);
+    const raws = await Promise.all(slice.map(s => fs.promises.readFile(transcriptReadFile(s.id), 'utf8').catch(() => null)));
+    if (signal?.aborted) break;
+    for (let j = 0; j < slice.length && hits.length < limit; j++) {
+      const raw = raws[j];
+      if (!raw) continue;
+      const snippet = matchTranscriptRaw(raw, q, plainQuery);
+      if (snippet !== null) hits.push({session: slice[j], matchedIn: 'body', snippet});
     }
   }
   return hits;
@@ -1006,4 +1131,9 @@ function clearFocus(id, expected) {
   return true;
 }
 
-module.exports = {create, touch, save, recent, find, findAll, search, FILE, appendTurn, transcript, writeTranscript, transcriptFile, TRANSCRIPTS, locked, MAX_TRANSCRIPT_TURNS, MAX_TRANSCRIPT_BYTES, focusFile, saveFocus, loadFocus, clearFocus, hasFocus, focusMatches, FOCUS_DIR};
+// A Claude Code or Codex chat from a terminal, shared into muser while it runs there
+// (src/server/claude-live-host.js, codex-live-host.js). The terminal holds it, so the
+// resume lists leave it out; a search or its id still opens it.
+const sharedFromTerminal = s => s?.origin === 'claude-cli' || s?.origin === 'codex-cli';
+
+module.exports = {sharedFromTerminal, create, touch, save, recent, find, findAll, search, searchAsync, FILE, appendTurn, transcript, writeTranscript, transcriptFile, TRANSCRIPTS, locked, MAX_TRANSCRIPT_TURNS, MAX_TRANSCRIPT_BYTES, focusFile, saveFocus, loadFocus, clearFocus, hasFocus, focusMatches, FOCUS_DIR};

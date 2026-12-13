@@ -76,20 +76,27 @@ function attachDropped(attach, entry) {
   return Object.keys(attach).some(k => attach[k] !== built[k]);
 }
 
+// [entry] is on stored chat [sessionId]: its agent's session is that chat (an entry whose
+// agent carries no session — a test fake — counts by its own id).
+function onSession(entry, sessionId) {
+  const cur = entry.agent?.session?.id;
+  return cur ? cur === sessionId : entry.id === sessionId;
+}
+
 function busyOf(entry) {
   const s = entry.controller?.s ?? entry.controller?.get?.();
   // Deep H12: `s?.busy ?? agent.busy` never reached the agent when the
   // snapshot said false (false is not nullish) — yet agent.busy is the
   // authoritative check (it sees every worker's turn/starting, src/agent.js).
-  // Busy is the OR of all three views: the snapshot, the agent (whose getter
-  // already covers its workers), and the snapshot's own worker list.
-  let workersBusy = false;
+  // Short-circuit before calling entry.agent.agents() so every streaming chunk
+  // does not allocate fresh worker snapshot arrays while s.busy is already true.
+  if (s?.busy || entry.agent?.busy) return true;
+  if (Array.isArray(s?.agents) && s.agents.some(a => a?.state === 'working' || a?.state === 'starting')) return true;
   try {
     const list = typeof entry.agent?.agents === 'function' ? entry.agent.agents() : null;
-    if (Array.isArray(list)) workersBusy = list.some(a => a?.state === 'working' || a?.state === 'starting');
+    if (Array.isArray(list) && list.some(a => a?.state === 'working' || a?.state === 'starting')) return true;
   } catch {}
-  const snapshotWorkersBusy = Array.isArray(s?.agents) && s.agents.some(a => a?.state === 'working' || a?.state === 'starting');
-  return !!(s?.busy || entry.agent?.busy || workersBusy || snapshotWorkersBusy);
+  return false;
 }
 function approvalOf(entry) {
   const s = entry.controller?.s ?? entry.controller?.get?.();
@@ -100,7 +107,11 @@ function approvalOf(entry) {
 // loses all of that when closed (close() kills its shells), so eviction and
 // idle sweep must treat every one of those as active.
 function activeOf(entry) {
-  const s = entry.controller?.s ?? entry.controller?.get?.();
+  // A slash command may still own a schedule or a worktree after /send
+  // replies. It need not block chat input, but closing the host loses it.
+  const c = entry.controller;
+  if (c?.overnightRun || c?.raceRun || c?.huntRunning) return true;
+  const s = c?.s ?? c?.get?.();
   if (!s) return busyOf(entry);
   // Deep H12: the agents check used to read a.running / a.status, fields the
   // worker snapshot (src/agent.js snapshot()) does not have — the live field
@@ -203,6 +214,10 @@ class SessionsHost extends EventEmitter {
     if (typeof controller?.subscribe === 'function') {
       entry._unsubscribe = controller.subscribe(() => this.onEntryChange(entry));
     }
+    // A /resume inside this conversation must not land on a chat another conversation of
+    // this Server is on (two devices on one chat; see Controller.resumeHolders).
+    if (controller && typeof controller === 'object') controller.hostHolders = sid => this.holdersOf(sid, entry);
+    if (controller && typeof controller === 'object') controller.hostRelease = sid => this.releaseFor(sid, entry);
     this.emitEvent({type: 'session-opened', sessionId: id, at: Date.now()});
     return entry;
   }
@@ -232,10 +247,49 @@ class SessionsHost extends EventEmitter {
     }
   }
 
+  // The conversation whose agent is on stored chat [sessionId] now. An entry keeps the id it
+  // was opened with, but a /resume inside it moves its agent to another chat: looking the
+  // id up alone missed that, so the phone or the GUI opened a second conversation (a second
+  // device) on a chat this Server already had open.
+  entryOn(sessionId) {
+    if (!sessionId) return null;
+    const direct = this.entries.get(sessionId);
+    if (direct && onSession(direct, sessionId)) return direct;
+    for (const e of this.entries.values()) if (e.agent?.session?.id === sessionId) return e;
+    return null;
+  }
+  // The other conversations of this Server on [sessionId] ([except] is the asker), in the
+  // shape of src/session-holders.js.
+  holdersOf(sessionId, except = null) {
+    const out = [];
+    if (!sessionId) return out;
+    for (const e of this.entries.values()) if (e !== except && onSession(e, sessionId)) out.push({kind: 'conversation', pid: process.pid, title: e.agent?.session?.title || null});
+    return out;
+  }
+
+  // 2026-12-12 (the user: "Close it there first" is tiresome): a /resume in one conversation
+  // of this Server takes the chat over from the others of this Server that are on it and have
+  // nothing going on — they are closed (their screens see session-closed), and the resume goes
+  // ahead. One that is working, waits for an approval or holds anything a close would lose
+  // (activeOf) stays, and the resume still says where the chat is open.
+  async releaseFor(sessionId, except = null) {
+    if (!sessionId) return 0;
+    const closing = [];
+    for (const e of [...this.entries.values()]) {
+      if (e === except || !onSession(e, sessionId) || activeOf(e)) continue;
+      try { closing.push(this.closeSync(e.id, 'taken-over')); } catch {}
+    }
+    // Their devices let go of the chat first, so this one is its only device on Muse.
+    await Promise.all(closing.filter(Boolean).map(p => p.catch(() => {})));
+    return closing.length;
+  }
+
   infoOf(entry) {
     const a = entry.agent;
     return {
       id: entry.id,
+      // The chat the conversation is on now (differs from id after a /resume inside it).
+      storedId: a?.session?.id ?? entry.id,
       cwd: a?.cwd ?? null,
       title: a?.session?.title ?? null,
       turns: a?.session?.turns ?? 0,
@@ -251,6 +305,20 @@ class SessionsHost extends EventEmitter {
     };
   }
   list() { return [...this.entries.values()].map(e => this.infoOf(e)); }
+
+  // A version update is not an explicit stop. Use the same veto as close(id), and
+  // never treat a missing snapshot, pending approval, or half-open chat as idle.
+  canStopForUpdate() {
+    if (this._shuttingDown || this._inflight.size || this._pendingOpens || this._opening.size) return false;
+    for (const entry of this.entries.values()) {
+      const c = entry.controller;
+      const s = c?.s ?? c?.get?.();
+      if (!s || typeof s.busy !== 'boolean' || !Array.isArray(s.queue) ||
+          !Array.isArray(s.shells) || !Array.isArray(s.agents)) return false;
+      if (activeOf(entry) || c.pending?.length || c.queue?.length || s.approvalQueue > 0) return false;
+    }
+    return true;
+  }
 
   // Make room for one more conversation: close least-recently-used idle ones.
   // The default conversation is exempt (see the header). Throws 409 when every
@@ -340,13 +408,15 @@ class SessionsHost extends EventEmitter {
     // the /open route too). An already-open conversation is returned as-is —
     // the values can only shape a conversation the factory actually builds.
     const attach = attachOptsOf(attachOpts);
+    const on = this.entryOn(ref);
+    if (on) { this.touch(on.id); if (attachDropped(attach, on)) on.attachDropped = true; return on; }
     const existing = this.entries.get(ref);
     if (existing) { this.touch(ref); if (attachDropped(attach, existing)) existing.attachDropped = true; return existing; }
     if (this._opening.has(ref)) return this._opening.get(ref).then(entry => { if (attachDropped(attach, entry)) entry.attachDropped = true; return entry; });
     let session;
     try { session = this.findSession(ref); } catch (e) { throw new HostError(400, e.message); }
     if (!session) throw new HostError(404, 'session not found: ' + ref);
-    const already = this.entries.get(session.id);
+    const already = this.entryOn(session.id) || this.entries.get(session.id);
     if (already) { this.touch(session.id); if (attachDropped(attach, already)) already.attachDropped = true; return already; }
     if (this._opening.has(session.id)) return this._opening.get(session.id).then(entry => { if (attachDropped(attach, entry)) entry.attachDropped = true; return entry; });
     if (!this.create) throw new HostError(501, 'session hosting is not enabled');
@@ -449,7 +519,7 @@ class SessionsHost extends EventEmitter {
     const closings = [];
     for (const id of [...this.entries.keys()]) {
       const entry = this.entries.get(id);
-      try { if (entry?.agent?.busy && entry.agent.cancelAll) await entry.agent.cancelAll().catch(() => {}); } catch {}
+      try { if (entry?.agent) entry.agent.shuttingDown = true; if (entry?.agent?.busy && entry.agent.cancelAll) await entry.agent.cancelAll().catch(() => {}); } catch {}
       const p = this.closeSync(id, 'shutdown');
       if (p) closings.push(p);
     }

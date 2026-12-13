@@ -348,3 +348,25 @@ test('#192 pc-login: a wrong 2FA code is retried within the same login', async (
   assert.equal(auth.snapshot().phase, 'authenticated');
   assert.equal(tfCalls, 2, 'the completed OTP stage was not thrown away');
 });
+
+// 2026-12-11: account 2's device registration was found deleted after its muse.ai web login
+// lapsed. The expected VM is read from the web session; its 401 reached start() with status 401
+// and was taken for the pair's own, so the pair was dropped and the next login asked for the code.
+test('a lapsed web login (the expected-VM read answers 401) keeps the saved device pair', async () => {
+  const pair = {access_token: 'old', refresh_token: 'r:1'};
+  const {a, disk} = auth({disk: {sdkToken: 'mgst_x', nodeId: 'n1', device: pair},
+    expectedVm: async () => { throw Object.assign(new Error('Muse login expired'), {status: 401}); },
+    request: async (s, route) => { if (route.endsWith('/fetch_vms')) return {vm_list: [{vm_id: 'vm1', vm_auth_token: 'vt'}]}; throw new Error('unexpected ' + route); }});
+  await assert.rejects(a.start(true), e => e.loginExpired === true && e.status === undefined);
+  assert.deepEqual(disk().device, pair, 'the registration is kept; only the web login needs taking again');
+  await assert.rejects(a.vm(), e => e.loginExpired === true);
+});
+
+test('a network failure of the expected-VM read is not a login lapse: the pair stays and no relogin is implied', async () => {
+  const pair = {access_token: 'old', refresh_token: 'r:1'};
+  const {a, disk} = auth({disk: {sdkToken: 'mgst_x', nodeId: 'n1', device: pair},
+    expectedVm: async () => { throw Object.assign(new Error('fetch failed'), {network: true}); },
+    request: async () => ({vm_list: [{vm_id: 'vm1', vm_auth_token: 'vt'}]})});
+  await assert.rejects(a.start(true), e => e.network === true && !e.loginExpired);
+  assert.deepEqual(disk().device, pair);
+});

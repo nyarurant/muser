@@ -237,8 +237,10 @@ function appendWorklogEvent(conversationId, event, {dir, worklog} = {}) {
     const id = String(conversationId ?? '');
     if (!id) return false; // no usable conversation id
     const wl = new Worklog({sessionId: id, dir: worklogDir(dir)});
-    if (!wl.append(fields)) return false;
-    return wl.flush() > 0;
+    try {
+      if (!wl.append(fields)) return false;
+      return wl.flush() > 0;
+    } finally { try { wl.close(); } catch {} }
   } catch { return false; }
 }
 

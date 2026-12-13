@@ -123,3 +123,21 @@ test('plan usage: a failed lookup does not block a later read that has a cached 
   const p = await usage.plan(web);
   assert.equal(p.percentUsed, 7);
 });
+
+// muse.ai moved its page chunks from /_next/static/chunks/ to /_next/static/immutable/chunks/
+// (2026-12-04); the crawl that only knew the old folder found nothing and every usage read failed.
+test('plan usage: the action id is found under immutable/chunks/ as well', async t => {
+  usage.resetWeb();
+  const dir = tmp(t); process.env.MUSER_USAGE_FILE = path.join(dir, 'usage.json'); t.after(() => { delete process.env.MUSER_USAGE_FILE; });
+  const good = 'c'.repeat(42), pages = {
+    '/': '<script src="/_next/static/immutable/chunks/main.js"></script>',
+    '/_next/static/immutable/chunks/main.js': 'x "static/immutable/chunks/act.js"',
+    '/_next/static/immutable/chunks/act.js': '(0,r.createServerReference)("' + good + '",r.callServer,void 0,r.findSourceMapURL,"fetchSubscriptionAction")',
+  };
+  const web = {
+    pageText: async route => { if (!(route in pages)) throw new Error('404'); return pages[route]; },
+    serverAction: async id => id === good ? {ok: true, text: '1:{"subscription":{"usage":{"percentUsed":18}}}\n'} : {ok: false, status: 404, text: ''},
+  };
+  const p = await usage.plan(web);
+  assert.equal(p.percentUsed, 18);
+});

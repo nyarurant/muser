@@ -202,8 +202,26 @@ function normalizeName(name) {
   return 'skill-' + h.toString(16).padStart(8, '0');
 }
 
+const skillFileCache = new Map();
+const SKILL_FILE_CACHE_MAX = 512;
+const frontmatterCache = new Map();
+const FRONTMATTER_CACHE_MAX = 512;
 function skillFile(dir, onError) {
-  try { const f = fs.readdirSync(dir).find(n => n.toLowerCase() === 'skill.md'); return f ? path.join(dir, f) : null; } catch (e) { onError?.(e); return null; }
+  let dirStamp = null;
+  try { const st = fs.statSync(dir, {bigint: true}); dirStamp = st.ino + ':' + st.mtimeNs + ':' + st.ctimeNs; } catch {}
+  if (dirStamp) {
+    const hit = skillFileCache.get(dir);
+    if (hit && hit.stamp === dirStamp) return hit.file;
+  }
+  try {
+    const f = fs.readdirSync(dir).find(n => n.toLowerCase() === 'skill.md');
+    const file = f ? path.join(dir, f) : null;
+    if (dirStamp) {
+      if (skillFileCache.size >= SKILL_FILE_CACHE_MAX && !skillFileCache.has(dir)) skillFileCache.delete(skillFileCache.keys().next().value);
+      skillFileCache.set(dir, {stamp: dirStamp, file});
+    }
+    return file;
+  } catch (e) { skillFileCache.delete(dir); onError?.(e); return null; }
 }
 
 // Skills load() skipped, and why: a name collision after normalisation, or a SKILL.md over
@@ -275,10 +293,18 @@ function load(cwd) {
       }
       let meta = {}, fmDuplicates = [], fmUnclosed = false;
       try {
-        const size = fs.statSync(file).size;
+        const st = fs.statSync(file, {bigint: true});
+        const size = Number(st.size);
         if (size > MAX_FILE) { lastDiag.push({name: normalizeName(e.name), dir, file, source: src.id, reason: 'too-large', size}); continue; }
-        const fm = frontmatter(fs.readFileSync(file, 'utf8'));
-        meta = fm.meta; fmDuplicates = fm.duplicates || []; fmUnclosed = fm.unclosed === true;
+        const fStamp = st.ino + ':' + st.size + ':' + st.mtimeNs + ':' + st.ctimeNs;
+        let fm = frontmatterCache.get(file);
+        if (!fm || fm.stamp !== fStamp) {
+          const parsed = frontmatter(fs.readFileSync(file, 'utf8'));
+          fm = {stamp: fStamp, meta: parsed.meta, duplicates: parsed.duplicates || [], unclosed: parsed.unclosed === true};
+          if (frontmatterCache.size >= FRONTMATTER_CACHE_MAX && !frontmatterCache.has(file)) frontmatterCache.delete(frontmatterCache.keys().next().value);
+          frontmatterCache.set(file, fm);
+        }
+        meta = fm.meta; fmDuplicates = fm.duplicates; fmUnclosed = fm.unclosed;
       } catch (err) {
         // A locked or unreadable SKILL.md (editor/antivirus on Windows) used to vanish with
         // no trace at all, unlike the diagnosed size/collision skips (audit c17 #3).

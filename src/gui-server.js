@@ -27,6 +27,7 @@ const DIFF_CAP = 200000; // v3: a per-file diff body is capped at 200k chars (tr
 const GIT_TIMEOUT_MS = 15000, GIT_DIFF_TIMEOUT_MS = 30000; // generous but bounded
 const GIT_MAX_BUFFER = 32 * 1024 * 1024; // room for a big status/numstat/diff before the JS-side caps apply
 const MAX_SSE_CLIENTS = 64; // c4#6 (deep #33): an unbounded set of half-open SSE subscribers otherwise pins conversations and CPU
+const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024; // drop stalled SSE consumers before their write buffer grows unboundedly
 const CHANGES_CACHE_MS = 1000; // c4#7 (deep #34): /api/changes re-runs up to 6 git commands per call — coalesce + briefly cache per cwd
 const AVATAR_CACHE_TTL_MS = 5 * 60 * 1000; // c4#10 (deep #37): an avatar changed on muse.ai is re-read within minutes, not never
 
@@ -35,21 +36,47 @@ function defaultDiscoveryFile() { return path.join(os.homedir(), '.muser', 'gui.
 // Deep-copy a value into plain JSON. Functions, AbortSignals (approval calls carry one),
 // timers (a pending approval holds one) and circular references are dropped: none of them
 // can cross the wire, and the approval request object would not stringify at all otherwise.
+// Direct recursive sanitizer (avoids JSON.parse(JSON.stringify(...)) double round-trip).
+function plainWalk(v, ancestors) {
+  if (v === null) return null;
+  const ty = typeof v;
+  if (ty === 'string' || ty === 'boolean') return v;
+  if (ty === 'number') return Number.isFinite(v) ? v : null;
+  if (ty === 'undefined' || ty === 'function' || ty === 'symbol') return undefined;
+  if (ty === 'bigint') throw new TypeError('BigInt is not JSON-serializable');
+  if (v instanceof AbortSignal) return undefined;
+  if (typeof v._onTimeout === 'function') return undefined; // a Node timer
+  if (typeof v.toJSON === 'function') {
+    const converted = v.toJSON('');
+    if (converted !== v) return plainWalk(converted, ancestors);
+  }
+  if (v instanceof String) return String(v);
+  if (v instanceof Number) { const n = Number(v); return Number.isFinite(n) ? n : null; }
+  if (v instanceof Boolean) return Boolean(v.valueOf());
+  if (ancestors.includes(v)) return undefined;
+  ancestors.push(v);
+  try {
+    if (Array.isArray(v)) {
+      const len = v.length, out = new Array(len);
+      for (let i = 0; i < len; i++) {
+        const item = plainWalk(v[i], ancestors);
+        out[i] = item === undefined ? null : item;
+      }
+      return out;
+    }
+    const keys = Object.keys(v), out = {};
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const item = plainWalk(v[k], ancestors);
+      if (item !== undefined) out[k] = item;
+    }
+    return out;
+  } finally { ancestors.pop(); }
+}
 function plain(value) {
   try {
-    const ancestors = [];
-    const out = JSON.stringify(value, function (key, v) {
-      if (typeof v === 'function') return undefined;
-      if (v && typeof v === 'object') {
-        if (v instanceof AbortSignal) return undefined;
-        if (typeof v._onTimeout === 'function') return undefined; // a Node timer
-        while (ancestors.length && ancestors[ancestors.length - 1] !== this) ancestors.pop();
-        if (ancestors.includes(v)) return undefined;
-        ancestors.push(v);
-      }
-      return v;
-    });
-    return out === undefined ? null : JSON.parse(out);
+    const out = plainWalk(value, []);
+    return out === undefined ? null : out;
   } catch { return null; }
 }
 
@@ -121,12 +148,20 @@ function plainList(list) {
 //     at all keeps a `question` the Controller opened some other way, as before.
 function focusForWire(s, a) {
   if (!s.focus) return null;
-  const f = plain(s.focus);
-  if (!f || typeof f !== 'object') return f;
-  if (Array.isArray(f.evidence)) {
-    f.evidenceTotal = f.evidence.length;
-    if (f.evidence.length > FOCUS_EVIDENCE_TAIL) f.evidence = f.evidence.slice(-FOCUS_EVIDENCE_TAIL);
+  const raw = s.focus;
+  if (typeof raw !== 'object') return plain(raw);
+  // Slice evidence BEFORE plain() so a 300-entry Focus log doesn't get deep-walked
+  // every 50ms only to discard 260 items right afterward.
+  let f;
+  if (Array.isArray(raw.evidence) && raw.evidence.length > FOCUS_EVIDENCE_TAIL) {
+    const shallow = {...raw, evidence: raw.evidence.slice(-FOCUS_EVIDENCE_TAIL)};
+    f = plain(shallow);
+    if (f && typeof f === 'object') f.evidenceTotal = raw.evidence.length;
+  } else {
+    f = plain(raw);
+    if (f && typeof f === 'object' && Array.isArray(f.evidence)) f.evidenceTotal = f.evidence.length;
   }
+  if (!f || typeof f !== 'object') return f;
   if (typeof f.goal !== 'string' || !f.goal) {
     const goal = s.goal?.text ?? (typeof a?.standingGoal === 'function' ? a.standingGoal()?.text : null);
     if (typeof goal === 'string' && goal) f.goal = goal;
@@ -208,7 +243,7 @@ class GuiServer {
   // routes also live under /api/s/:id/... per conversation. serverDiscoveryFile (or
   // MUSER_SERVER_FILE) additionally writes ~/.muser/server.json; onStop backs
   // POST /api/server/stop; accounts/recent providers are injectable for tests.
-  constructor({controller, agent, token, port, version, discoveryFile, host, serverDiscoveryFile, onStop, accountsProvider, recentProvider, execSessionIds, setup, accountsAdmin} = {}) {
+  constructor({controller, agent, token, port, version, discoveryFile, host, serverDiscoveryFile, onStop, accountsProvider, recentProvider, searchProvider, execSessionIds, setup, accountsAdmin} = {}) {
     this.setup = setup || null;
     // app-ui: the account registry / pool / config the /api/accounts routes use (tests inject a fake).
     this.accountsAdmin = accountsAdmin || null;
@@ -234,6 +269,7 @@ class GuiServer {
     this.onStop = onStop || null;
     this.accountsProvider = accountsProvider || null;
     this.recentProvider = recentProvider || null;
+    this.searchProvider = searchProvider || null;
     this.execSessionIds = execSessionIds || null; // () => Set of exec-run conversation ids (tests inject)
     this.link = null; // src/link/link.js Link, attached by serve() once it is up (muser link)
     this.clients = new Set(); // the default entry's SSE clients (kept for compat)
@@ -258,6 +294,8 @@ class GuiServer {
     this.eventsHeartbeatMs = 25000; // SSE keep-alive cadence; an open stream also touches its host entry (#61)
     this.unsubscribe = null;
     this.startedAt = null;
+    this._pendingMutations = 0;
+    this._stoppingForUpdate = false;
     this._hostListener = null;
     this._setupListener = null;
   }
@@ -301,10 +339,12 @@ class GuiServer {
     this.setup.on('change', this._setupListener);
   }
   broadcastSetup() {
-    if (!this.setup) return;
-    const setup = this.setupState();
+    if (!this.setup || !this.serverClients.size) return;
+    const frame = 'data: ' + JSON.stringify({kind: 'setup', setup: this.setupState()}) + '\n\n';
     for (const client of [...this.serverClients]) {
-      try { client.res.write('data: ' + JSON.stringify({kind: 'setup', setup}) + '\n\n'); } catch { this.dropServerClient(client); }
+      const res = client.res;
+      if (!res || res.writableEnded || res.destroyed || (res.writableLength || 0) > MAX_SSE_BUFFER_BYTES) { this.dropServerClient(client); continue; }
+      try { res.write(frame); } catch { this.dropServerClient(client); }
     }
   }
   // Deep H1: the stable per-object id for an approval or menu, assigned on
@@ -341,6 +381,35 @@ class GuiServer {
   resolveEntry(id) { return this.host ? this.host.get(id) : (this.ownEntry && this.ownEntry.id === id ? this.ownEntry : null); }
   allEntries() { return this.host ? [...this.host.entries.values()] : this.ownEntry ? [this.ownEntry] : []; }
   state(entry) { const c = (entry || this.defaultEntry())?.controller; return c ? (c.s || c.get()) : {}; }
+
+  // v7 C: this conversation's own changed files and their sequence, as the
+  // Controller records them (Controller.sessionChangesSnapshot). A controller
+  // without the recorder (a test fake) falls back to the session object's own
+  // fields, and to empty / 0 when there are none.
+  sessionChangesSeqOf(entry) {
+    const c = entry?.controller;
+    if (c && typeof c.syncSessionChanges === 'function') {
+      try { c.syncSessionChanges(); } catch {}
+      const seq = c._changesSeq;
+      if (Number.isSafeInteger(seq) && seq > 0) return seq;
+    }
+    if (c && typeof c.sessionChangesSnapshot === 'function') {
+      try { const s = c.sessionChangesSnapshot(); return Number.isSafeInteger(s?.seq) && s.seq > 0 ? s.seq : 0; } catch {}
+    }
+    const seq = entry?.agent?.session?.changesSeq;
+    return Number.isSafeInteger(seq) && seq > 0 ? seq : 0;
+  }
+  sessionChangesOf(entry) {
+    const c = entry?.controller;
+    try {
+      if (c && typeof c.sessionChangesSnapshot === 'function') {
+        const s = c.sessionChangesSnapshot();
+        return {files: Array.isArray(s?.files) ? s.files.filter(x => typeof x === 'string') : [], seq: Number.isSafeInteger(s?.seq) && s.seq > 0 ? s.seq : 0};
+      }
+    } catch {}
+    const sess = entry?.agent?.session;
+    return {files: Array.isArray(sess?.changedFiles) ? sess.changedFiles.filter(x => typeof x === 'string') : [], seq: Number.isSafeInteger(sess?.changesSeq) && sess.changesSeq > 0 ? sess.changesSeq : 0};
+  }
 
   // gui-serve: the weekly plan in the snapshot is only re-read by the Controller
   // at a turn's end (and a few other moments), so a conversation left open in
@@ -418,6 +487,12 @@ class GuiServer {
       agents: plain(s.agents) || [],
       plan: s.plan ? plain(s.plan) : null,
       account: s.account ? plain(s.account) : null,
+      // v7 C: bumped every time this conversation's tools change a file, so a
+      // GUI re-reads /changes only when this moves (see sessionChangesOf).
+      changesSeq: this.sessionChangesSeqOf(entry),
+      // /model: the local model this conversation runs on (null = Muse) and its context use.
+      provider: s.provider ? plain(s.provider) : null,
+      context: s.context ? plain(s.context) : null,
       // serverfirst (out-CL §1): the three fields the remote Controller
       // already consumes (remote-controller.mjs applySnapshot) but no
       // snapshot ever sent, so /account add's screen, its prompt and the
@@ -439,6 +514,9 @@ class GuiServer {
       // itself stays server-side — POST .../menu {value} resolves it (see menuPick).
       // Without this, /account, /settings, the quota choice and friends were
       // visible in the TUI but unreachable from any other front-end.
+      // A slash command's panel (src/ui/panel.mjs), only ever opened for a terminal window that
+      // asked for panels (/send {panels: true}); plain data as it is.
+      panel: s.panel ? plain(s.panel) : null,
       menu: s.menu ? {
         id: this.menuIdOf(s.menu),
         title: s.menu.title ?? null,
@@ -452,11 +530,20 @@ class GuiServer {
         // (see menuSide). Each option's `group` (the /settings genre
         // heading, view.mjs) is plain data and rides along as-is.
         side: typeof s.menu.side === 'function',
+        // Type-to-filter (/settings, src/ui/menu-filter.mjs): drawn and keyed by the client; the
+        // options' help line and extra search words ride along as plain text.
+        ...(s.menu.filterable ? {filterable: true} : {}),
+        // Collapsible genres (/settings): the client opens and closes them itself; expandAt says
+        // the menu was reopened at its row (that row's genre opens).
+        ...(s.menu.collapsible ? {collapsible: true} : {}),
+        ...(s.menu.expandAt ? {expandAt: true} : {}),
         options: (s.menu.options || []).map(o => ({
           value: plain(o?.value ?? null),
           label: typeof o?.label === 'string' ? o.label : String(o?.value ?? ''),
           ...(typeof o?.desc === 'string' ? {desc: o.desc} : {}),
           ...(typeof o?.group === 'string' ? {group: o.group} : {}),
+          ...(typeof o?.help === 'string' ? {help: o.help} : {}),
+          ...(typeof o?.keys === 'string' ? {keys: o.keys} : {}),
           ...(o?.danger ? {danger: true} : {}),
           ...(o?.mark ? {mark: true} : {}),
         })),
@@ -531,6 +618,10 @@ class GuiServer {
         try { if (!res.headersSent) res.writeHead(500, {'content-type': 'application/json'}); res.end(JSON.stringify({error: 'internal error'})); } catch {}
       });
     });
+    // Keep loopback HTTP/1.1 keep-alive connections open across client pools (muser-gui / muser-gpui)
+    // instead of churning sockets every 5s. close() calls closeAllConnections(), so shutdown stays instant.
+    server.keepAliveTimeout = 60000;
+    server.headersTimeout = 65000;
     this.server = server;
     try {
       await new Promise((resolve, reject) => {
@@ -547,6 +638,14 @@ class GuiServer {
     for (const entry of this.allEntries()) this.attachEntry(entry);
     this.attachHostListener();
     this.attachSetupListener();
+    // A Codex chat in a terminal, shared through the shared Codex app-server (src/server/codex-live-host.js).
+    if (this.host && !this.codexLiveHost && process.env.MUSER_CODEX_LIVE !== 'off') {
+      try { const {CodexLiveHost} = require('./server/codex-live-host'); this.codexLiveHost = new CodexLiveHost({host: this.host}); this.codexLiveHost.start().catch(() => {}); } catch {}
+    }
+    // The engines' plan use, read on a timer as the dashboard did (src/engines/usage-poll.js).
+    if (this.host && !this.usagePoller && !process.env.NODE_TEST_CONTEXT && process.env.MUSER_USAGE_POLL !== 'off') {
+      try { this.usagePoller = require('./engines/usage-poll').instance().start(); } catch {}
+    }
     await this.writeDiscoveryChecked();
     return this;
     })();
@@ -560,7 +659,7 @@ class GuiServer {
   // Controller changes to its own /api/s/:id/events (or /api/events) clients.
   attachEntry(entry) {
     if (!entry || this.attached.has(entry)) return;
-    const att = {clients: new Set(), unsubscribe: null};
+    const att = {clients: new Set(), unsubscribe: null, stateTimer: null};
     if (entry === this.defaultEntry()) this.clients = att.clients;
     att.unsubscribe = typeof entry.controller?.subscribe === 'function' ? entry.controller.subscribe(() => this.onControllerChange(entry, att)) : null;
     this.attached.set(entry, att);
@@ -568,6 +667,7 @@ class GuiServer {
   detachEntry(id) {
     for (const [entry, att] of [...this.attached]) {
       if (entry.id !== id) continue;
+      if (att.stateTimer) { clearTimeout(att.stateTimer); att.stateTimer = null; }
       if (att.unsubscribe) { try { att.unsubscribe(); } catch {} }
       for (const client of [...att.clients]) this.dropClient(client, att);
       this.attached.delete(entry);
@@ -577,6 +677,8 @@ class GuiServer {
   async close() {
     if (this.setup && this._setupListener) { try { this.setup.removeListener('change', this._setupListener); } catch {} this._setupListener = null; }
     if (this.host && this._hostListener) { try { this.host.removeListener('event', this._hostListener); } catch {} this._hostListener = null; }
+    if (this.codexLiveHost) { try { this.codexLiveHost.stop(); } catch {} this.codexLiveHost = null; }
+    if (this.usagePoller) { try { this.usagePoller.stop(); } catch {} this.usagePoller = null; }
     for (const [, att] of [...this.attached]) {
       if (att.unsubscribe) { try { att.unsubscribe(); } catch {} att.unsubscribe = null; }
       for (const client of [...att.clients]) this.dropClient(client, att);
@@ -672,7 +774,8 @@ class GuiServer {
 
   authorized(req) {
     const header = req.headers.authorization || '';
-    const expected = Buffer.from('Bearer ' + this.token), given = Buffer.from(header);
+    if (this._authToken !== this.token) { this._authToken = this.token; this._authBuf = Buffer.from('Bearer ' + this.token); }
+    const expected = this._authBuf, given = Buffer.from(header);
     return given.length === expected.length && crypto.timingSafeEqual(given, expected);
   }
 
@@ -680,6 +783,16 @@ class GuiServer {
     if (!this.authorized(req)) return this.json(res, 401, {error: 'unauthorized'});
     const url = new URL(req.url, 'http://127.0.0.1');
     const p = url.pathname;
+    if (this._stoppingForUpdate) return this.json(res, 503, {error: 'server is restarting'});
+    // An in-flight submission may not have reached the controller yet. Count it
+    // from before its body is read until its handler returns, including opens.
+    const mutation = req.method !== 'GET' && p !== '/api/server/stop-if-idle' && p !== '/api/server/handover';
+    if (mutation) this._pendingMutations++;
+    try { return await this.route(req, res, url, p); }
+    finally { if (mutation) this._pendingMutations--; }
+  }
+
+  async route(req, res, url, p) {
     // First-run setup (setup mode): server-level routes, answered before any
     // conversation route — like /api/server/* below, and deliberately NOT in
     // the phone channel's allowlist (src/link/channel-server.js), so a paired
@@ -710,19 +823,87 @@ class GuiServer {
       }
       return this.jsonNoStore(res, 200, {ok: true});
     }
+    if (req.method === 'POST' && p === '/api/setup/fix') {
+      const body = await this.readBody(req, res).catch(() => null); if (body === null) return;
+      if (!this.setup || typeof this.setup.fix !== 'function') return this.jsonNoStore(res, 409, {error: 'setup is not running'});
+      try { return this.jsonNoStore(res, 200, this.setup.fix()); }
+      catch (e) { return this.jsonNoStore(res, e && e.status === 409 ? 409 : 500, {error: String(e?.message || e)}); }
+    }
     if (req.method === 'POST' && p === '/api/setup/cancel') {
       const body = await this.readBody(req, res).catch(() => null); if (body === null) return;
       if (!this.setup) return this.jsonNoStore(res, 409, {error: 'setup is not running'});
       try { this.setup.cancel(); } catch (e) { return this.jsonNoStore(res, e.status || 400, {error: e.message}); }
       return this.jsonNoStore(res, 200, {ok: true});
     }
+    // Codex Remote's API (/api/remote/*: the Android app, v16 design) answered by muser itself
+    // (src/remote-compat, merge step 8). Behind the same Bearer check; the phone reaches it
+    // through muser link, whose PC side adds the token.
+    if (p.startsWith('/api/remote/')) {
+      if (!this.remoteCompat) {
+        const {createRemoteCompat} = require('./remote-compat');
+        const sessionsKit = require('./sessions');
+        this.remoteCompat = createRemoteCompat({port: this.port, token: this.token, projects: () => {
+          // New-chat folder choices: the folders of recent conversations, newest first.
+          const seen = new Set(), out = [];
+          for (const s of sessionsKit.recent(null, {limit: 300})) {
+            if (!s?.cwd || seen.has(s.cwd.toLowerCase())) continue;
+            seen.add(s.cwd.toLowerCase()); out.push({cwd: s.cwd, name: require('node:path').basename(s.cwd) || s.cwd});
+            if (out.length >= 20) break;
+          }
+          return out;
+        }});
+      }
+      if (await this.remoteCompat.handle(req, res, url)) return;
+    }
+    // The overlay (gpt-accounts-dashboard/overlay-dotnet): the engines' plan use in the
+    // dashboard's /api/accounts shape, and a refresh now (src/engines/usage-poll.js).
+    if (req.method === 'GET' && p === '/api/overlay/accounts') return this.jsonNoStore(res, 200, require('./engines/usage-poll').overlayAccounts());
+    if (req.method === 'POST' && p === '/api/overlay/refresh') {
+      try { await require('./engines/usage-poll').instance().tick({force: true}); } catch {}
+      return this.jsonNoStore(res, 200, {ok: true});
+    }
+    // Claude Code sessions in a terminal, shared live with muser (src/engines/claude-live.js):
+    // the CLI's channel plugin registers here and forwards its permission prompts. Behind the
+    // same Bearer check (the plugin reads ~/.muser/server.json); not on the phone's allowlist.
+    if (req.method === 'POST' && p.startsWith('/api/claude-live/')) {
+      const body = await this.readBody(req, res); if (body === null) return;
+      if (this.host && !this.claudeLiveHost) {
+        const {ClaudeLiveHost} = require('./server/claude-live-host');
+        this.claudeLiveHost = new ClaudeLiveHost({host: this.host});
+      }
+      const live = require('./engines/claude-live').instance();
+      try {
+        if (p === '/api/claude-live/register') return this.json(res, 200, live.register(body));
+        if (p === '/api/claude-live/unregister') return this.json(res, 200, live.unregister(body));
+        if (p === '/api/claude-live/session') return this.json(res, 200, live.updateSession(body));
+        if (p === '/api/claude-live/permission-request') return this.json(res, 200, live.permissionRequest(body));
+        return this.json(res, 404, {error: 'not found'});
+      } catch (e) { return this.json(res, 400, {error: String(e?.message || e)}); }
+    }
     // v5 server-wide routes (remote/SERVER.md): about the server itself, not one
     // conversation. They answer in single-conversation mode too (one session),
     // except the session-opening ones, which need a SessionsHost.
-    if (req.method === 'GET' && p === '/api/server') return this.json(res, 200, this.serverInfo());
+    if (req.method === 'GET' && p === '/api/server') return this.jsonWithEtag(req, res, 200, this.serverInfo());
     // app-ux: the GUI theme for paired clients (read-only; see ui-config.js).
-    if (req.method === 'GET' && p === '/api/ui-config') return this.json(res, 200, buildUiConfig());
+    if (req.method === 'GET' && p === '/api/ui-config') {
+      if (!this._uiConfigBuf) this._uiConfigBuf = Buffer.from(JSON.stringify(buildUiConfig()), 'utf8');
+      res.writeHead(200, {'content-type': 'application/json', 'content-length': this._uiConfigBuf.length, 'cache-control': 'private, max-age=3600'});
+      return res.end(this._uiConfigBuf);
+    }
     if (req.method === 'GET' && p === '/api/server/events') return this.serverEvents(req, res);
+    // Never overload /stop with an optional flag: older builds ignore its body.
+    if (req.method === 'POST' && p === '/api/server/stop-if-idle') {
+      const body = await this.readBody(req, res).catch(() => null);
+      if (body === null) return;
+      if (body.pid !== process.pid || body.startedAt !== this.startedAt || !this.canStopForUpdate())
+        return this.json(res, 409, {error: 'server changed or is not idle'});
+      // No await between the final check and refusing new work. Flush the reply
+      // before shutdown can close its socket.
+      this._stoppingForUpdate = true;
+      this.json(res, 200, {ok: true});
+      setTimeout(() => { Promise.resolve(this.onStop()).catch(() => {}); }, 10).unref?.();
+      return;
+    }
     if (req.method === 'POST' && p === '/api/server/stop') {
       // c4#2 (deep #29): a body readBody already refused (400/413, null) must
       // not run the side effect — the stop used to be scheduled anyway.
@@ -731,6 +912,17 @@ class GuiServer {
       if (!this.onStop) return this.json(res, 501, {error: 'stop is not available'});
       this.json(res, 200, {ok: true});
       setTimeout(() => { Promise.resolve(this.onStop()).catch(() => {}); }, 10).unref?.();
+      return;
+    }
+    // Service mode (src/server/service.js): the user signed in and their own server wants to
+    // start. This one stops as soon as no conversation is working or waiting for an answer.
+    if (req.method === 'POST' && p === '/api/server/handover') {
+      const body = await this.readBody(req, res).catch(() => null);
+      if (body === null) return;
+      if (process.env.MUSER_SERVICE !== '1') return this.json(res, 409, {error: 'not a service-mode server'});
+      if (!this.onStop) return this.json(res, 501, {error: 'stop is not available'});
+      this.json(res, 202, {ok: true});
+      this.handOverWhenIdle();
       return;
     }
     // muser link (remote/DESIGN.md): pairing and paired-device management for
@@ -765,7 +957,7 @@ class GuiServer {
       const terminated = this.terminateRevokedDevice(removed.id || String(target), removed);
       return this.json(res, 200, {ok: true, terminated});
     }
-    if (req.method === 'GET' && p === '/api/sessions') return this.sessionList(url, res);
+    if (req.method === 'GET' && p === '/api/sessions') return this.sessionList(url, res, req);
     if (req.method === 'POST' && p === '/api/sessions') {
       const body = await this.readBody(req, res); if (body === null) return;
       if (!this.host) return this.json(res, 501, {error: 'session hosting is not enabled'});
@@ -832,7 +1024,15 @@ class GuiServer {
     if (req.method === 'GET' && p === '/api/events') return this.events(entry, req, res);
     if (req.method === 'GET' && p === '/api/complete') return this.complete(entry, url, res);
     if (req.method === 'GET' && p === '/api/changes') return this.changes(entry, url, res);
-    if (req.method === 'GET' && p === '/api/muse-avatar') return this.museAvatar(entry, res, url.searchParams.get('video'));
+    if (req.method === 'GET' && p === '/api/muse-avatar') return this.museAvatar(entry, res, url.searchParams.get('video'), req);
+    // v8: another account's Muse picture, as last seen by a conversation on that account.
+    if (req.method === 'GET' && p === '/api/account-avatar') {
+      const saved = controller.demoGui?.() ? null : await require('./account-avatars').readAsync(url.searchParams.get('id'));
+      if (!saved) return this.json(res, 404, {error: 'no avatar'});
+      if (saved.etag && req.headers['if-none-match'] === saved.etag) { res.writeHead(304, {etag: saved.etag, 'cache-control': 'private, max-age=60'}); return res.end(); }
+      res.writeHead(200, {'content-type': saved.type, 'content-length': saved.data.length, ...(saved.etag ? {etag: saved.etag} : {}), 'cache-control': 'private, max-age=60'});
+      return res.end(saved.data);
+    }
     if (req.method === 'GET' && p === '/api/image') return this.workspaceImage(entry, res, url.searchParams.get('path'));
     if (req.method === 'GET' && p === '/api/outputs') return this.outputs(entry, url, res);
     if (req.method === 'GET' && p === '/api/entries') return this.entriesPage(entry, url, res);
@@ -925,7 +1125,9 @@ class GuiServer {
       // 202, so the promise is watched for one tick before answering; a
       // rejection after that belongs to the turn and is only swallowed.
       let submitError = null, submitPromise = null;
-      try { submitPromise = Promise.resolve(controller.submit(text)); } catch (e) { submitError = e; }
+      // panels: a terminal client (the CLI) draws slash-command panels; the GUI and the phone
+      // do not, and get the command's lines in the chat as before.
+      try { submitPromise = Promise.resolve(controller.submit(text, {panels: body.panels === true})); } catch (e) { submitError = e; }
       if (submitPromise) {
         // c4#4 (deep #31): the one-tick watch below can only catch failures
         // that land before the 202. A rejection AFTER it used to be written
@@ -958,10 +1160,38 @@ class GuiServer {
       // the approval the client saw; approval() rejects a mismatch with 409.
       return this.approval(entry, body.decision, res, body?.approvalId ?? body?.decision?.approvalId);
     }
+    // v7 A: this conversation's accounts as data (the per-conversation shape of
+    // docs/gui-protocol.md v7). The unprefixed route is intercepted earlier by
+    // the server-wide admin route, whose answer carries the same fields for the
+    // default conversation added to its own shape (see accountsRoute).
+    if (req.method === 'GET' && p === '/api/accounts') {
+      if (typeof controller.apiAccounts !== 'function') return this.json(res, 501, {error: 'accounts are not available'});
+      try { return this.json(res, 200, await controller.apiAccounts({plans: url.searchParams.get('plans') !== '0'})); }
+      catch (e) { return this.json(res, 500, {error: String(e?.message || e)}); }
+    }
+    // v7 B: this conversation's models as data (providers.choices, as /model lists).
+    if (req.method === 'GET' && p === '/api/models') {
+      if (typeof controller.apiModels !== 'function') return this.json(res, 501, {error: 'models are not available'});
+      try { return this.json(res, 200, await controller.apiModels({engines: url.searchParams.get('engines') === '1'})); }
+      catch (e) { return this.json(res, 500, {error: String(e?.message || e)}); }
+    }
+    if (req.method === 'POST' && p === '/api/model') {
+      const body = await this.readBody(req, res); if (body === null) return;
+      if (typeof body.key !== 'string' || !body.key) return this.json(res, 400, {error: 'key is required'});
+      if (typeof controller.apiModelSwitch !== 'function') return this.json(res, 501, {error: 'switching models is not available'});
+      try {
+        const r = await controller.apiModelSwitch(body.key, {engines: body.engines === true});
+        if (r?.ok) return this.json(res, 200, {ok: true, result: r.result || 'switched'});
+        return this.json(res, r?.status || 400, {error: r?.error || 'model switch failed'});
+      } catch (e) { return this.json(res, e.status || 500, {error: String(e?.message || e)}); }
+    }
     if (req.method === 'POST' && p === '/api/account') {
-      // {id}: switch this conversation (Controller.accountCommand — checks login and device,
-      // reserves the switch for the turn's end when busy). {add: label}: start adding an
-      // account (the Edge login opens on THIS PC; its questions arrive as state.prompt).
+      // {id}: switch this conversation (202 at once, as before; v7: with
+      // "wait": true, through Controller.apiAccountSwitch — the
+      // requestAccountSwitch judgements, awaited, with the outcome in the answer). {cancel: true}: cancel a reserved switch. {add: label}: start
+      // adding an account (the Edge login opens on THIS PC; its questions arrive
+      // as state.prompt). A controller without apiAccountSwitch keeps the old
+      // fire-and-forget switch through accountCommand (202).
       const body = await this.readBody(req, res); if (body === null) return;
       if (typeof body.add === 'string') {
         if (typeof controller.addAccountFlow !== 'function') return this.json(res, 501, {error: 'adding accounts is not available'});
@@ -969,7 +1199,25 @@ class GuiServer {
         Promise.resolve(controller.addAccountFlow(body.add.trim())).catch(() => {});
         return this.json(res, 202, {ok: true});
       }
+      if (body.cancel === true && typeof controller.apiAccountSwitch === 'function') {
+        try {
+          const r = await controller.apiAccountSwitch({cancel: true});
+          if (r?.ok) return this.json(res, 200, {ok: true, result: r.result || 'cancelled'});
+          return this.json(res, r?.status || 400, {error: r?.error || 'account switch failed'});
+        } catch (e) { return this.json(res, e.status || 500, {error: String(e?.message || e)}); }
+      }
       if (typeof body.id !== 'string' || !body.id) return this.json(res, 400, {error: 'id or add is required'});
+      // v7: the awaited switch with its outcome only when the client asks for it
+      // ({"wait": true}). Without it the route answers 202 at once, as it always
+      // did: an older client (the Android app gives a request 30 s) would
+      // otherwise time out on a slow switch that then happens anyway.
+      if (body.wait === true && typeof controller.apiAccountSwitch === 'function') {
+        try {
+          const r = await controller.apiAccountSwitch({id: body.id});
+          if (r?.ok) return this.json(res, 200, {ok: true, result: r.result || 'switched'});
+          return this.json(res, r?.status || 400, {error: r?.error || 'account switch failed'});
+        } catch (e) { return this.json(res, e.status || 500, {error: String(e?.message || e)}); }
+      }
       if (typeof controller.accountCommand !== 'function') return this.json(res, 501, {error: 'switching accounts is not available'});
       Promise.resolve(controller.accountCommand(body.id)).catch(() => {});
       return this.json(res, 202, {ok: true});
@@ -1013,6 +1261,18 @@ class GuiServer {
       controller.setMode(body.mode);
       return this.json(res, 200, {ok: true, mode: body.mode});
     }
+    // The open panel: {close: true} closes it; {action} runs one of ITS rows' actions (nothing
+    // else is accepted, so this is no back door for arbitrary commands).
+    if (req.method === 'POST' && p === '/api/panel') {
+      const body = await this.readBody(req, res); if (body === null) return;
+      const st = this.state(entry), panel = st?.panel;
+      if (!panel) return this.json(res, 409, {error: 'no panel open'});
+      if (body?.close === true) { controller.closePanel?.(); return this.json(res, 200, {ok: true}); }
+      const action = typeof body?.action === 'string' ? body.action : '';
+      if (!action || !(panel.rows || []).some(r => r?.action === action)) return this.json(res, 400, {error: 'no such panel action'});
+      try { const r = controller.panelAction?.(action); if (r && typeof r.catch === 'function') r.catch(() => {}); } catch (e) { return this.json(res, 500, {error: String(e?.message || e)}); }
+      return this.json(res, 200, {ok: true});
+    }
     if (req.method === 'POST' && p === '/api/menu') {
       const body = await this.readBody(req, res); if (body === null) return;
       if (body?.cancel === true) return this.menuCancel(entry, res, body);
@@ -1037,6 +1297,18 @@ class GuiServer {
       if (target === 'bang' || target === 'all') { try { controller.bangStop?.abort(); } catch {} }
       return this.json(res, 200, {ok: true, target});
     }
+    // v7: stop one parallel agent by its tag — what picking a working agent in
+    // the /agents menu does (Agent.stopAgent), without the menu. 404 for a tag
+    // the agent does not know.
+    if (req.method === 'POST' && p === '/api/agent-stop') {
+      const body = await this.readBody(req, res); if (body === null) return;
+      if (typeof body.tag !== 'string' || !body.tag) return this.json(res, 400, {error: 'tag is required'});
+      if (typeof agent.stopAgent !== 'function') return this.json(res, 501, {error: 'stopping agents is not available'});
+      const list = typeof agent.agents === 'function' ? agent.agents() || [] : [];
+      if (!list.some(x => x?.tag === body.tag)) return this.json(res, 404, {error: 'no such agent'});
+      Promise.resolve(agent.stopAgent(body.tag)).catch(() => {});
+      return this.json(res, 200, {ok: true});
+    }
     if (req.method === 'POST' && p === '/api/shell-kill') {
       const body = await this.readBody(req, res); if (body === null) return;
       if (typeof body.id !== 'string' || !body.id) return this.json(res, 400, {error: 'id is required'});
@@ -1048,6 +1320,28 @@ class GuiServer {
 
   // GET /api/server (v5): the resident server itself — version, pid, start time,
   // the open conversations, the default conversation's Muse, and the accounts.
+  // Explicit, fail-closed contract for automatic restarts. The session summary's
+  // busy/approval flags do not include questions, shell commands or queued work.
+  canStopForUpdate() {
+    if (!this.onStop || this._stoppingForUpdate || this._pendingMutations) return false;
+    try {
+      if (this.setup && this.setup.state()?.phase !== 'done') return false;
+      return this.host?.canStopForUpdate?.() === true;
+    } catch { return false; }
+  }
+
+  // Stop for the handover once nothing is in progress (checked every few seconds).
+  handOverWhenIdle(everyMs = 3000) {
+    if (this._handover) return;
+    const check = () => {
+      if (!this.canStopForUpdate()) return;
+      this._stoppingForUpdate = true;
+      clearInterval(this._handover);
+      Promise.resolve(this.onStop()).catch(() => {});
+    };
+    this._handover = setInterval(check, everyMs); this._handover.unref?.();
+    check();
+  }
   serverInfo() {
     const def = this.defaultEntry();
     let sessions;
@@ -1059,7 +1353,8 @@ class GuiServer {
       if (this.accountsProvider) accounts = this.accountsProvider() || [];
       else { const a = require('./accounts'); const active = a.activeId(); accounts = a.list().map(x => ({id: x.id, label: x.label, active: x.id === active})); }
     } catch {}
-    return {protocol: 6, version: this.version, pid: process.pid, startedAt: this.startedAt, port: this.port, sessions, muse: {name: def?.controller?.museName ?? def?.museName ?? null}, accounts, link: this.linkState(), setup: {phase: this.setupPhase()}};
+    return {protocol: 6, version: this.version, pid: process.pid, startedAt: this.startedAt, port: this.port,
+      canStopForUpdate: this.canStopForUpdate(), sessions, muse: {name: def?.controller?.museName ?? def?.museName ?? null}, accounts, link: this.linkState(), setup: {phase: this.setupPhase()}, ...(process.env.MUSER_SERVICE === '1' ? {service: true} : {})};
   }
 
   // The link as the local API may show it: state() carries the pairing code for
@@ -1146,22 +1441,55 @@ class GuiServer {
   // created); an interactive conversation has none and reports null, so a
   // caller can keep exec-made folders out of its project candidates. A conversation made
   // before the mark existed still reads 'exec' when an exec run on record names it.
-  sessionList(url, res) {
+  // q= (0.3.9 app/GUI): search every stored conversation, titles first, then what was said
+  // in it (src/sessions.js search, the one /resume uses) — the list keeps every conversation
+  // now, and the newest 200 alone left older ones out of reach. Each hit carries matchedIn
+  // ('title' | 'body') and, for a body hit, a snippet around the match.
+  async sessionList(url, res, req = null) {
     const cwd = url.searchParams.get('cwd') || undefined;
     const limitRaw = Number(url.searchParams.get('limit'));
     const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 200) : 50;
-    let recent;
-    try { recent = this.recentProvider ? this.recentProvider(cwd) : require('./sessions').recent(cwd); }
-    catch (e) { return this.json(res, 500, {error: e.message}); }
+    const q = String(url.searchParams.get('q') || '').trim().slice(0, 200);
+    let picked;
+    try {
+      if (q) {
+        if (this.searchProvider) picked = (await this.searchProvider(q, {cwd, limit})) || [];
+        else {
+          const ac = new AbortController();
+          const onClose = () => ac.abort();
+          req?.on?.('close', onClose);
+          try { picked = (await require('./sessions').searchAsync(q, {cwd, limit, signal: ac.signal})) || []; }
+          finally { req?.off?.('close', onClose); }
+          if (ac.signal.aborted || res.writableEnded) return;
+        }
+      } else {
+        const list = this.recentProvider ? (this.recentProvider(cwd) || []).slice(0, limit) : (require('./sessions').recent(cwd, {limit}) || []);
+        picked = list.map(s => ({session: s}));
+      }
+    } catch (e) { return this.json(res, 500, {error: e.message}); }
     let execIds = null;
     try { execIds = this.execSessionIds ? this.execSessionIds() : require('./exec-status').sessionIds(); } catch {}
-    const sessions = (recent || []).slice(0, limit).map(s => {
-      const entry = this.resolveEntry(s.id);
+    // The other windows' and muser exec runs' status files are read once for the whole list:
+    // read again for every conversation, 200 of them took 5.5 s (the GUI gave up waiting).
+    const seen = {};
+    const once = {readWindows: () => (seen.w ??= require('./window-status').readAll()), readExecs: () => (seen.e ??= require('./server/status').execRuns())};
+    // Pre-index open host entries by stored session id so 200 rows don't linearly scan open entries.
+    let openById = null;
+    if (this.host?.entries && typeof this.host.entries.values === 'function') {
+      openById = new Map();
+      for (const e of this.host.entries.values()) {
+        const sid = e.agent?.session?.id || e.id;
+        if (sid && !openById.has(sid)) openById.set(sid, e);
+      }
+    }
+    const sessions = picked.filter(h => h && h.session).map(({session: s, matchedIn, snippet}) => {
+      // The conversation on this chat now (a /resume inside one moves it off its own id).
+      const entry = openById ? (openById.get(s.id) || null) : (this.host?.entryOn ? this.host.entryOn(s.id) : this.resolveEntry(s.id));
       const origin = typeof s.origin === 'string' && s.origin ? s.origin : (execIds && execIds.has(s.id) ? 'exec' : null);
       // heldBy: a standalone window / muser exec on this PC has it open (it cannot be opened here).
       let heldBy = null;
-      if (!entry && this.host?.holders) { try { const h = this.host.holders(s.id) || []; if (h.length) heldBy = h.map(x => ({kind: x.kind, pid: x.pid})); } catch {} }
-      return {id: s.id, cwd: s.cwd ?? null, title: s.title || '', turns: s.turns ?? 0, created: s.created ?? null, updated: s.updated ?? null, account: s.account ?? null, origin, open: !!entry, busy: entry ? !!this.state(entry).busy : false, ...(heldBy ? {heldBy} : {})};
+      if (!entry && this.host?.holders) { try { const h = this.host.holders(s.id, once) || []; if (h.length) heldBy = h.map(x => ({kind: x.kind, pid: x.pid})); } catch {} }
+      return {id: s.id, cwd: s.cwd ?? null, title: s.title || '', turns: s.turns ?? 0, created: s.created ?? null, updated: s.updated ?? null, account: s.account ?? null, origin, open: !!entry, busy: entry ? !!this.state(entry).busy : false, ...(heldBy ? {heldBy} : {}), ...(q ? {matchedIn: matchedIn || 'title', snippet: snippet || ''} : {})};
     });
     return this.json(res, 200, {sessions});
   }
@@ -1302,7 +1630,8 @@ class GuiServer {
     const before = url.searchParams.get('before');
     let end = all.length;
     if (before !== null) {
-      const idx = all.findIndex(e => String(e?.id) === before);
+      let idx = -1;
+      for (let i = all.length - 1; i >= 0; i--) { if (String(all[i]?.id) === before) { idx = i; break; } }
       if (idx < 0) return this.json(res, 404, {error: 'unknown entry'});
       end = idx;
     }
@@ -1365,9 +1694,12 @@ class GuiServer {
     try { client.res.end(); } catch {}
   }
   broadcastServerEvent(event) {
-    if (!event) return;
+    if (!event || !this.serverClients.size) return;
+    const frame = 'data: ' + JSON.stringify({kind: 'event', event}) + '\n\n';
     for (const client of [...this.serverClients]) {
-      try { client.res.write('data: ' + JSON.stringify({kind: 'event', event}) + '\n\n'); } catch { this.dropServerClient(client); }
+      const res = client.res;
+      if (!res || res.writableEnded || res.destroyed || (res.writableLength || 0) > MAX_SSE_BUFFER_BYTES) { this.dropServerClient(client); continue; }
+      try { res.write(frame); } catch { this.dropServerClient(client); }
     }
   }
 
@@ -1460,15 +1792,22 @@ class GuiServer {
       const def = accounts.activeId(), used = this.accountsInUse();
       const vms = new Map();
       for (const s of all) if (s.vm) vms.set(s.vm, (vms.get(s.vm) || 0) + 1);
+      // v7 A (additive): the default conversation's current account, its reserved
+      // switch and whether it runs on a local model ride along, so the unprefixed
+      // route answers the v7 questions too (the per-conversation shape itself is
+      // served under /api/s/:id/accounts — see dispatch).
+      const defEntry = this.defaultEntry();
+      const curId = defEntry ? (typeof defEntry.agent?.effectiveAccountId === 'function' ? defEntry.agent.effectiveAccountId() : defEntry.agent?.accountId ?? null) : null;
       const items = all.map(s => ({
-        id: s.id, label: s.label, isDefault: s.id === def, inUse: used.has(s.id),
+        id: s.id, label: s.label, isDefault: s.id === def, inUse: used.has(s.id), current: s.id === curId,
         hasLogin: s.hasLogin ?? null, device: s.device ?? null, available: s.available ?? null,
         percentUsed: s.percentUsed ?? s.plan?.percentUsed ?? null, quotaStatus: s.quotaStatus ?? null,
         resetsAt: s.plan?.resetsAt ?? null, planName: s.plan?.plan ?? null,
         sharedMuse: !!(s.vm && vms.get(s.vm) > 1), removable: s.id !== accounts.DEFAULT_ID,
       }));
       let threshold = null; try { threshold = accounts.threshold(); } catch {}
-      return this.json(res, 200, {accounts: items, auto: !!pool.autoEnabled(), defaultId: def, threshold});
+      const reservation = defEntry?.controller?.accountSwitchReservation;
+      return this.json(res, 200, {accounts: items, auto: !!pool.autoEnabled(), defaultId: def, threshold, reserved: reservation ? {id: reservation.id, label: reservation.label} : null, local: !!defEntry?.agent?.local});
     }
     if (req.method !== 'POST') return this.json(res, 404, {error: 'not found'});
     const body = await this.readBody(req, res); if (body === null) return;
@@ -1532,7 +1871,7 @@ class GuiServer {
           return this.json(res, 200, {items: Object.entries(types || {}).filter(([name]) => match(name)).map(([name, def]) => ({text: name, desc: t(String(def?.description || name)), readOnly: !!def?.readOnly}))});
         }
         if (kind === 'skill') {
-          const list = require('./skills').load(cwd) || [];
+          const list = (typeof entry.controller?.skillList === 'function' ? entry.controller.skillList() : require('./skills').load(cwd)) || [];
           return this.json(res, 200, {items: list.filter(s => s.enabled && match(s.name)).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0).map(s => ({text: s.name, desc: String(s.description || '')}))});
         }
         const files = ['AGENTS.md', 'CLAUDE.md', 'MUSE.md', '.muser/instructions.md'];
@@ -1564,6 +1903,10 @@ class GuiServer {
     const now = Date.now();
     const hit = this._changesCache.get(cwd);
     if (hit && now - hit.at < this.changesCacheMs) return hit.promise;
+    if (this._changesCache.size >= 64) {
+      for (const [k, v] of this._changesCache) if (now - v.at >= this.changesCacheMs) this._changesCache.delete(k);
+      if (this._changesCache.size >= 64) this._changesCache.delete(this._changesCache.keys().next().value);
+    }
     const promise = this.computeChangedFiles(cwd);
     const rec = {at: now, promise};
     this._changesCache.set(cwd, rec);
@@ -1588,12 +1931,14 @@ class GuiServer {
       const err = new Error('could not read repository status'); err.code = 'GIT_FAILED'; err.cause = e; throw err;
     }
     if (inside !== 'true') return null;
-    let branch = null;
-    try { branch = (await gitRun(cwd, ['symbolic-ref', '--short', '-q', 'HEAD'])).trim() || null; } catch { branch = null; }
-    let parsed;
-    try { parsed = parseStatusZ(await gitRun(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])); }
-    catch (e) { const err = new Error('could not read repository status'); err.code = 'GIT_FAILED'; err.cause = e; throw err; }
-    const counts = await this.numstatMap(cwd);
+    // Run the 3 independent read-only git queries in parallel (saves ~50-65% wall-clock on Windows).
+    const [branch, parsed, counts] = await Promise.all([
+      gitRun(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']).then(s => s.trim() || null, () => null),
+      gitRun(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']).then(parseStatusZ, e => {
+        const err = new Error('could not read repository status'); err.code = 'GIT_FAILED'; err.cause = e; throw err;
+      }),
+      this.numstatMap(cwd),
+    ]);
     const files = parsed.map(f => {
       if (f.status === 'untracked') return {...f, added: null, deleted: null};
       const c = counts.get(f.path);
@@ -1634,7 +1979,7 @@ class GuiServer {
   // the user set for their Muse on muse.ai (identity.avatar), read through the chat gateway's
   // workspace files (/fs/raw/...) as Muse Desktop Community does. Each is fetched once per
   // serve and kept; 404 when the Muse has no such image or video.
-  async museAvatar(entry, res, video = null) {
+  async museAvatar(entry, res, video = null, req = null) {
     try {
       if (video !== null && !/^[a-z_]{1,40}$/.test(video)) return this.json(res, 400, {error: 'bad video name'});
       // The identity/avatar cache is per conversation in v5: two conversations can
@@ -1664,11 +2009,16 @@ class GuiServer {
         const type = String(r?.contentType || '').split(';')[0].trim().toLowerCase();
         const ok = video === null ? /^image\/(png|jpeg|webp|gif)$/.test(type) : /^video\/(mp4|webm)$/.test(type);
         if (!ok || !r.data || r.data.length > (video === null ? 8 : 32) * 1024 * 1024) return null;
-        return {type, data: Buffer.from(r.data)};
+        const buf = Buffer.from(r.data);
+        const etag = 'W/"' + crypto.createHash('sha1').update(buf).digest('base64url') + '"';
+        // v8: the still image is also kept per account, for the account menu's other rows (async write).
+        if (video === null && accountKey) await require('./account-avatars').saveAsync(String(accountKey), type, buf).catch(() => {});
+        return {type, data: buf, etag};
       })().catch(e => { cache.avatars.delete(key); throw e; }));
       const a = await cache.avatars.get(key);
       if (!a) return this.json(res, 404, {error: video ? 'no such avatar video' : 'no avatar'});
-      res.writeHead(200, {'content-type': a.type, 'content-length': a.data.length, 'cache-control': 'private, max-age=3600'});
+      if (a.etag && req?.headers?.['if-none-match'] === a.etag) { res.writeHead(304, {etag: a.etag, 'cache-control': 'private, max-age=3600'}); return res.end(); }
+      res.writeHead(200, {'content-type': a.type, 'content-length': a.data.length, ...(a.etag ? {etag: a.etag} : {}), 'cache-control': 'private, max-age=3600'});
       res.end(a.data);
     } catch (e) { return this.json(res, 502, {error: 'avatar unavailable: ' + e.message}); }
   }
@@ -1718,11 +2068,14 @@ class GuiServer {
       // c4#8: a real git failure is a 502, not {repo: false}.
       const info = await this.changedFiles(cwd).catch(e => { if (e?.code === 'GIT_FAILED') { this.json(res, 502, {error: 'could not read repository status'}); return undefined; } throw e; });
       if (info === undefined) return;
-      if (!info) return this.json(res, 200, {repo: false});
+      // v7 C: the files THIS conversation's tools changed ride along as their
+      // own list — also when the folder is not a git repository at all.
+      const session = this.sessionChangesOf(entry).files;
+      if (!info) return this.json(res, 200, {repo: false, session});
       const files = info.files.map(f => ({path: f.path, status: f.status, added: f.added, deleted: f.deleted}));
       let added = 0, deleted = 0;
       for (const f of files) { if (f.added !== null) added += f.added; if (f.deleted !== null) deleted += f.deleted; }
-      return this.json(res, 200, {repo: true, branch: info.branch, files, added, deleted});
+      return this.json(res, 200, {repo: true, branch: info.branch, files, added, deleted, session});
     }
     // A diff is served ONLY for a path in the current changed-files list (never an
     // arbitrary path): an unlisted path — or a non-repo cwd — is a 404.
@@ -1761,19 +2114,25 @@ class GuiServer {
   async outputs(entry, url, res) {
     const shellId = url.searchParams.get('shell');
     if (shellId === null) {
+      const filterId = url.searchParams.get('id') || url.searchParams.get('callId');
       const raw = Array.isArray(entry.controller.outputs) ? entry.controller.outputs : [];
-      const outputs = raw.map((o, i) => {
+      const items = raw.map((o, i) => {
         const id = o && o.id !== undefined && o.id !== null && o.id !== '' ? String(o.id) : (o && o.at ? 'output-' + o.at + '-' + i : 'output-' + i);
         const title = o && typeof o.title === 'string' && o.title ? o.title : [o?.command, o?.summary].filter(v => typeof v === 'string' && v).join('  ');
-        // Stage 2 (memory): an output over the Controller's total cap lives in a file;
-        // resolve it through the Controller so the GUI still receives the full text.
+        return {o, id, title};
+      });
+      const selected = filterId ? items.filter(x => x.id === filterId) : items;
+      const outputs = (await Promise.all(selected.map(async ({o, id, title}) => {
+        // Stage 2 (memory): resolve spilled outputs asynchronously with a 1 MB cap so
+        // multi-MB files neither block the event loop nor allocate full strings before slicing.
+        if (entry.controller && typeof entry.controller.outputTextAsync === 'function') {
+          const {text, truncated} = await entry.controller.outputTextAsync(o, 1024 * 1024);
+          return {id, title, text, ...(truncated ? {truncated: true} : {})};
+        }
         const full = o && typeof o.text === 'string' ? o.text : (entry.controller && typeof entry.controller.outputText === 'function' ? entry.controller.outputText(o) : String(o?.text ?? ''));
-        // Audit #84: the list form returned every stored output in full
-        // (up to 30, unbounded each) while the shell form caps at 1 MB.
-        // The list form now caps each text the same way, flagged.
         const truncated = full.length > 1024 * 1024;
         return {id, title, text: truncated ? full.slice(0, 1024 * 1024) : full, ...(truncated ? {truncated: true} : {})};
-      }).reverse();
+      }))).reverse();
       return this.json(res, 200, {outputs});
     }
     if (!shellId) return this.json(res, 404, {error: 'unknown shell'});
@@ -1801,8 +2160,9 @@ class GuiServer {
     const initialEntries = this.state(entry).entries || [];
     const client = {res, entry, lastEntries: initialEntries, lastEntriesCount: initialEntries.length, lastEntriesTailId: initialEntries.length ? initialEntries[initialEntries.length - 1]?.id : undefined, lastStateJson: '', stateTimer: null, heartbeat: null};
     const state = this.snapshot(entry, false);
-    client.lastStateJson = JSON.stringify(state);
-    this.sendEvent(client, {kind: 'state', state});
+    const stateJson = JSON.stringify(state);
+    client.lastStateJson = stateJson;
+    this.sendRaw(client, 'data: {"kind":"state","state":' + stateJson + '}\n\n');
     // Audit #56: lastEntries starts at the CURRENT list, so entries added
     // while this client was disconnected were never sent to it — the initial
     // state frame carries no entries, and onControllerChange only diffs from
@@ -1829,12 +2189,18 @@ class GuiServer {
     if (att && !att.clients.delete(client)) return;
     if (!att && !this.clients.delete(client)) return;
     if (client.stateTimer) clearTimeout(client.stateTimer);
+    if (att && att.clients.size === 0 && att.stateTimer) { clearTimeout(att.stateTimer); att.stateTimer = null; }
     if (client.heartbeat) clearInterval(client.heartbeat);
     try { client.res.end(); } catch {}
   }
 
+  sendRaw(client, frame) {
+    const res = client.res;
+    if (!res || res.writableEnded || res.destroyed || (res.writableLength || 0) > MAX_SSE_BUFFER_BYTES) { this.dropClient(client); return; }
+    try { res.write(frame); } catch { this.dropClient(client); }
+  }
   sendEvent(client, obj) {
-    try { client.res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch { this.dropClient(client); }
+    this.sendRaw(client, 'data: ' + JSON.stringify(obj) + '\n\n');
   }
 
   // Controller.subscribe fires on every set(): entry appends (and wholesale list
@@ -1850,28 +2216,47 @@ class GuiServer {
   // still skips this entirely via the lastEntries identity check below.
   onControllerChange(entry, att) {
     att = att || this.attached.get(entry);
-    if (!att) return;
+    if (!att || !att.clients.size) return;
+    const entries = this.state(entry).entries || [];
+    const entryFrameCache = new Map();
+    let resetFrame = null;
     for (const client of [...att.clients]) {
-      const entries = this.state(entry).entries || [];
       if (client.lastEntries !== entries) {
         const prev = client.lastEntries || [];
         const prevCount = typeof client.lastEntriesCount === 'number' ? client.lastEntriesCount : prev.length;
         const prevTailId = typeof client.lastEntriesCount === 'number' ? client.lastEntriesTailId : (prev.length ? prev[prev.length - 1]?.id : undefined);
         const appended = entries.length >= prevCount && (prevCount === 0 || entries[prevCount - 1]?.id === prevTailId);
-        if (appended) for (const ent of entries.slice(prevCount)) this.sendEvent(client, {kind: 'entry', entry: plain(ent)});
-        else this.sendEvent(client, {kind: 'entries-reset', entries: plainList(entries.slice(-MAX_ENTRIES))});
+        if (appended) {
+          for (let i = prevCount; i < entries.length; i++) {
+            let frame = entryFrameCache.get(i);
+            if (frame === undefined) { frame = 'data: ' + JSON.stringify({kind: 'entry', entry: plain(entries[i])}) + '\n\n'; entryFrameCache.set(i, frame); }
+            this.sendRaw(client, frame);
+          }
+        } else {
+          if (resetFrame === null) resetFrame = 'data: ' + JSON.stringify({kind: 'entries-reset', entries: plainList(entries.slice(-MAX_ENTRIES))}) + '\n\n';
+          this.sendRaw(client, resetFrame);
+        }
         client.lastEntries = entries;
         client.lastEntriesCount = entries.length;
         client.lastEntriesTailId = entries.length ? entries[entries.length - 1]?.id : undefined;
       }
-      if (!client.stateTimer) {
-        client.stateTimer = setTimeout(() => {
-          client.stateTimer = null;
-          const state = this.snapshot(entry, false), json = JSON.stringify(state);
-          if (json !== client.lastStateJson) { client.lastStateJson = json; this.sendEvent(client, {kind: 'state', state}); }
-        }, STATE_DEBOUNCE_MS);
-        client.stateTimer.unref?.();
-      }
+    }
+    if (!att.stateTimer && att.clients.size) {
+      att.stateTimer = setTimeout(() => {
+        att.stateTimer = null;
+        if (!att.clients.size) return;
+        const state = this.snapshot(entry, false);
+        const stateJson = JSON.stringify(state);
+        let frame = null;
+        for (const client of [...att.clients]) {
+          if (stateJson !== client.lastStateJson) {
+            client.lastStateJson = stateJson;
+            if (frame === null) frame = 'data: {"kind":"state","state":' + stateJson + '}\n\n';
+            this.sendRaw(client, frame);
+          }
+        }
+      }, STATE_DEBOUNCE_MS);
+      att.stateTimer.unref?.();
     }
   }
 
@@ -1883,8 +2268,22 @@ class GuiServer {
     // a second, corrupt body. A stringify failure is a clean 500 instead.
     let body;
     try { body = JSON.stringify(obj); } catch { status = 500; body = JSON.stringify({error: 'internal error'}); }
-    res.writeHead(status, {'content-type': 'application/json', ...(headers || {})});
-    res.end(body);
+    const buf = Buffer.from(body, 'utf8');
+    res.writeHead(status, {'content-type': 'application/json', 'content-length': buf.length, ...(headers || {})});
+    res.end(buf);
+  }
+  jsonWithEtag(req, res, status, obj, headers) {
+    if (res.writableEnded) return;
+    let body;
+    try { body = JSON.stringify(obj); } catch { status = 500; body = JSON.stringify({error: 'internal error'}); }
+    const buf = Buffer.from(body, 'utf8');
+    const etag = 'W/"' + crypto.createHash('sha1').update(buf).digest('base64url') + '"';
+    if (status === 200 && req?.headers?.['if-none-match'] === etag) {
+      res.writeHead(304, {etag, ...(headers || {})});
+      return res.end();
+    }
+    res.writeHead(status, {'content-type': 'application/json', 'content-length': buf.length, etag, ...(headers || {})});
+    res.end(buf);
   }
   jsonNoStore(res, status, obj) { return this.json(res, status, obj, {'cache-control': 'no-store'}); }
 

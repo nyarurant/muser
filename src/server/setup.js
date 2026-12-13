@@ -141,6 +141,12 @@ class SetupFlow extends EventEmitter {
     this._lines = [];
     this._message = null;
     this._error = null;
+    // What kind of error, and a page that resolves it, for a window to act on (pc-login.js).
+    this._errorCode = null;
+    this._errorUrl = null;
+    // The stored file the error is about, when setting it aside fixes it (fix()); kept here,
+    // never sent: the window only learns that a fix exists.
+    this._errorStore = null;
     this._checkpointUrl = null;
   }
 
@@ -154,6 +160,9 @@ class SetupFlow extends EventEmitter {
       lines: [...this._lines],
       message: this._message,
       error: this._error,
+      errorCode: this._errorCode,
+      errorUrl: this._errorUrl,
+      errorFix: !!this._errorStore,
       checkpointUrl: this._checkpointUrl,
     };
   }
@@ -250,6 +259,19 @@ class SetupFlow extends EventEmitter {
   // Runs from idle / error / cancelled / checkpoint; a run already in
   // flight (or a finished one) is a 409. The promise resolves when the
   // flow stops: done, checkpoint, error and cancelled all land in state().
+  // The window's way out of an error that names a stored file (an unreadable login or device
+  // file, a token issue whose result is unknown): set that file aside (secure-store
+  // quarantine, a rename) so the next start() recreates it. Only after such an error.
+  fix(deps = {}) {
+    if (this._running) throw conflict('初回セットアップは実行中です。');
+    if (this._phase !== 'error' || !this._errorStore) throw conflict('直せるエラーがありません。');
+    const quarantine = deps.quarantine || (name => require('../secure-store').quarantine(name));
+    quarantine(this._errorStore);
+    this._reset();
+    this.emit('change');
+    return {ok: true};
+  }
+
   async start() {
     if (this._running) throw conflict('初回セットアップは既に実行中です。');
     if (!['idle', 'error', 'cancelled', 'checkpoint'].includes(this._phase)) throw conflict('初回セットアップは既に実行中です。');
@@ -315,6 +337,9 @@ class SetupFlow extends EventEmitter {
         const msg = e && e.message ? String(e.message) : String(e);
         this._error = msg;
         this._message = msg;
+        this._errorCode = e && typeof e.code === 'string' ? e.code : null;
+        this._errorUrl = e && typeof e.url === 'string' && /^https:\/\//.test(e.url) ? e.url : null;
+        this._errorStore = e && (e.code === 'store-unreadable' || e.code === 'sdk-issue-unknown') && typeof e.storeName === 'string' ? e.storeName : null;
       }
       this.emit('change');
     } finally {

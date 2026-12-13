@@ -370,18 +370,39 @@ function walkFiles(dir) {
 // built in the background: a synchronous rg inside the render froze the screen on "@" in a big
 // folder. Until it is there, complete() returns [] and loading(cwd) is true; onReady (a re-render)
 // is called when it arrives. A stale list keeps being used while a fresh one is built.
-let cache = null, pending = null;
+const CACHE_MAX_CWDS = 4;
+const cacheByCwd = new Map();
+const pendingByCwd = new Map();
+function getCache(cwd) {
+  const hit = cacheByCwd.get(cwd);
+  if (!hit) return null;
+  cacheByCwd.delete(cwd);
+  cacheByCwd.set(cwd, hit);
+  return hit;
+}
+function setCache(cwd, entry) {
+  cacheByCwd.delete(cwd);
+  if (cacheByCwd.size >= CACHE_MAX_CWDS) cacheByCwd.delete(cacheByCwd.keys().next().value);
+  cacheByCwd.set(cwd, entry);
+}
 // The mtime of one folder, or null when it is gone / not a folder. One stat per
 // folder: the cheap staleness probe below, never a rescan.
 function dirMtime(p) { try { const st = fs.statSync(p); return st.isDirectory() ? st.mtimeMs : null; } catch { return null; } }
+async function dirMtimeAsync(p) { try { const st = await fs.promises.stat(p); return st.isDirectory() ? st.mtimeMs : null; } catch { return null; } }
 // Snapshot the mtimes of the root and every folder the list names, taken when
-// the list is built. Creating, deleting or renaming an entry updates its
-// folder's mtime, so a later mismatch proves an outside change (an editor, a
-// checkout, another tool) without re-reading any folder's contents.
-function captureDirStamps(cwd, dirs) {
+// the list is built. Async batched so large repos do not block the event loop
+// with hundreds of synchronous NTFS stats right after rg completes.
+async function captureDirStampsAsync(cwd, dirs) {
   const stamps = new Map();
-  stamps.set('', dirMtime(cwd));
-  for (const d of dirs) { const rel = d.replace(/\/$/, ''); if (rel) stamps.set(rel, dirMtime(path.join(cwd, rel))); }
+  stamps.set('', await dirMtimeAsync(cwd));
+  const list = [];
+  for (const d of dirs) { const rel = d.replace(/\/$/, ''); if (rel) list.push(rel); }
+  const BATCH = 64;
+  for (let i = 0; i < list.length; i += BATCH) {
+    const slice = list.slice(i, i + BATCH);
+    const res = await Promise.all(slice.map(rel => dirMtimeAsync(path.join(cwd, rel))));
+    for (let j = 0; j < slice.length; j++) stamps.set(slice[j], res[j]);
+  }
   return stamps;
 }
 // The folder a fragment is being completed inside: 'src/a' completes in src/,
@@ -393,35 +414,61 @@ function fragmentDir(fragment) {
   return i === -1 ? '' : q.slice(0, i);
 }
 // Has any folder the cached list rests on changed since the list was built?
-// Compares the root, the folder the current fragment targets, and every other
-// folder in the snapshot (stats only — no directory is read). A target folder
-// the snapshot does not know counts as changed once and is then remembered, so
-// a still-empty new folder does not retrigger a refresh on every keystroke.
-function stampsChanged(cwd, fragment) {
-  if (!cache || cache.cwd !== cwd || !cache.dirStamps) return false;
+// Compares the root and the folder the current fragment targets synchronously
+// (at most 2 stats). Small repos (<= 16 folders) check every folder inline;
+// larger repos sweep the remaining folders asynchronously (throttled to 1.5s)
+// so typing or scrolling never stalls the UI with hundreds of NTFS statSyncs.
+const bgStampProbes = new Map();
+function scheduleBgStampProbe(cwd, snapCache, onReady) {
+  const now = Date.now();
+  if (bgStampProbes.has(cwd) || (snapCache.bgCheckedAt && now - snapCache.bgCheckedAt < 1500)) return;
+  snapCache.bgCheckedAt = now;
+  const entries = [...snapCache.dirStamps.entries()];
+  const p = (async () => {
+    for (const [rel, was] of entries) {
+      if (cacheByCwd.get(cwd) !== snapCache || pendingByCwd.has(cwd)) return;
+      let cur = null;
+      try { const st = await fs.promises.stat(rel ? path.join(cwd, rel) : cwd); cur = st.isDirectory() ? st.mtimeMs : null; } catch {}
+      if (cur !== was) { refresh(cwd, onReady); return; }
+    }
+  })().finally(() => { if (bgStampProbes.get(cwd) === p) bgStampProbes.delete(cwd); });
+  bgStampProbes.set(cwd, p);
+}
+function stampsChanged(cwd, fragment, onReady) {
+  const c = getCache(cwd);
+  if (!c || !c.dirStamps) return false;
   const target = fragmentDir(fragment);
-  if (target && !cache.dirStamps.has(target)) {
+  if (target && !c.dirStamps.has(target)) {
     const cur = dirMtime(path.join(cwd, target));
-    if (cur !== null) { cache.dirStamps.set(target, cur); return true; }
+    if (cur !== null) { c.dirStamps.set(target, cur); return true; }
   }
-  for (const [rel, was] of cache.dirStamps) {
-    if (dirMtime(rel ? path.join(cwd, rel) : cwd) !== was) return true;
+  if (c.dirStamps.size <= 16) {
+    for (const [rel, was] of c.dirStamps) {
+      if (dirMtime(rel ? path.join(cwd, rel) : cwd) !== was) return true;
+    }
+    return false;
   }
+  // Large repo: synchronously check root + current target folder (<= 2 stats),
+  // and sweep all other folders asynchronously off the render/input thread.
+  if (dirMtime(cwd) !== c.dirStamps.get('')) return true;
+  if (target && c.dirStamps.has(target) && dirMtime(path.join(cwd, target)) !== c.dirStamps.get(target)) return true;
+  scheduleBgStampProbe(cwd, c, onReady);
   return false;
 }
 function refresh(cwd, onReady) {
-  if (pending?.cwd === cwd) { if (onReady) pending.waiters.add(onReady); return pending.promise; }
-  const waiters = new Set(onReady ? [onReady] : []), entry = {cwd, waiters, rootAtStart: dirMtime(cwd), prevStamps: cache?.cwd === cwd ? cache.dirStamps : null};
-  entry.promise = listFilesAsync(cwd).then(found => {
+  const curPending = pendingByCwd.get(cwd);
+  if (curPending) { if (onReady) curPending.waiters.add(onReady); return curPending.promise; }
+  const prevCache = cacheByCwd.get(cwd);
+  const waiters = new Set(onReady ? [onReady] : []), entry = {cwd, waiters, rootAtStart: dirMtime(cwd), prevStamps: prevCache ? prevCache.dirStamps : null};
+  entry.promise = listFilesAsync(cwd).then(async found => {
     // No slice: cutting the candidate list at 20,000 made every file past it
     // permanently invisible to @ completion, however often the list refreshed
     // (fourth audit M12). The list is only names; complete() stays responsive
     // because it memoises per fragment.
     const files = found, dirs = new Set();
     for (const f of files) { const parts = f.split('/'); for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/') + '/'); }
-    // A listing for a folder left meanwhile (resume into another one) must not replace the new one's.
-    if (pending === entry || !cache || cache.cwd === cwd) {
-      const stamps = captureDirStamps(cwd, dirs);
+    const stamps = await captureDirStampsAsync(cwd, dirs);
+    if (pendingByCwd.get(cwd) === entry) {
       // A folder that changed while this listing was being built (or since the
       // previous list, for folders the new snapshot no longer / newly names)
       // may not be reflected in it: keep the list, but mark it stale so the
@@ -431,13 +478,13 @@ function refresh(cwd, onReady) {
         if (stamps.size !== entry.prevStamps.size) moved = true;
         else for (const [rel, was] of entry.prevStamps) if (stamps.get(rel) !== was) { moved = true; break; }
       }
-      cache = {cwd, at: moved ? 0 : Date.now(), list: [...dirs, ...files], dirStamps: stamps};
+      setCache(cwd, {cwd, at: moved ? 0 : Date.now(), list: [...dirs, ...files], dirStamps: stamps});
     }
   }).finally(() => {
-    if (pending === entry) pending = null; // only its own: a newer folder's listing may be running
+    if (pendingByCwd.get(cwd) === entry) pendingByCwd.delete(cwd);
     for (const w of waiters) { try { w(); } catch {} }
   });
-  pending = entry;
+  pendingByCwd.set(cwd, entry);
   return entry.promise;
 }
 function candidates(cwd, onReady, fragment) {
@@ -447,23 +494,31 @@ function candidates(cwd, onReady, fragment) {
   // A cheap folder-mtime probe on reuse spots that; the stale list keeps being
   // served while refresh() rebuilds it in the background, exactly like the
   // 30 s expiry path — never a synchronous rescan per keystroke.
-  if (!(cache?.cwd === cwd && Date.now() - cache.at < 30000) || stampsChanged(cwd, fragment)) refresh(cwd, onReady);
-  return cache?.cwd === cwd ? cache.list : [];
+  const curPending = pendingByCwd.get(cwd);
+  const c = getCache(cwd);
+  if (curPending) { if (onReady) curPending.waiters.add(onReady); }
+  else if (!(c && Date.now() - c.at < 30000) || stampsChanged(cwd, fragment, onReady)) refresh(cwd, onReady);
+  return (cacheByCwd.get(cwd)?.list) || [];
 }
 // Drop the cached list's freshness (the next candidates() call rebuilds it): files a tool or a
 // !command just created were invisible to @ completion for up to 30 s.
-function invalidate(cwd) { if (cache && (!cwd || cache.cwd === cwd)) cache.at = 0; completeCache.clear(); }
-function loading(cwd) { return pending?.cwd === cwd && cache?.cwd !== cwd; }
+function invalidate(cwd) {
+  if (!cwd) { for (const c of cacheByCwd.values()) c.at = 0; }
+  else { const c = cacheByCwd.get(cwd); if (c) c.at = 0; }
+  completeCache.clear();
+}
+function loading(cwd) { return pendingByCwd.has(cwd) && !cacheByCwd.has(cwd); }
 // Resolves when the list for cwd is there (tests, and anything that must wait for it).
-function ready(cwd) { candidates(cwd); return pending?.cwd === cwd ? pending.promise : Promise.resolve(); }
+function ready(cwd) { candidates(cwd); return pendingByCwd.get(cwd)?.promise || Promise.resolve(); }
 // Memoised per (cwd, fragment, limit); invalidated whenever the candidate list refreshes.
 const completeCache = new Map();
 function complete(fragment, cwd, limit = 6, onReady) {
   const list = candidates(cwd, onReady, fragment);
-  if (!cache || cache.cwd !== cwd) return [];
+  const c = cacheByCwd.get(cwd);
+  if (!c) return [];
   const key = cwd + '\0' + fragment + '\0' + limit;
   const hit = completeCache.get(key);
-  if (hit && hit.stamp === cache.at) return hit.result;
+  if (hit && hit.stamp === c.at) return hit.result;
   const q = fragment.toLowerCase().replace(/\\/g, '/');
   const score = f => {
     const l = f.toLowerCase(), base = l.split('/').filter(Boolean).pop() || l;
@@ -476,9 +531,9 @@ function complete(fragment, cwd, limit = 6, onReady) {
   const result = list.map(f => [f, score(f)]).filter(([, s]) => s < 9).sort((a, b) => a[1] - b[1] || a[0].length - b[0].length).slice(0, limit).map(([f]) => f);
   // No matches from a stale list may just mean the file is new: rebuild in the background so the
   // next render can find it, instead of reporting "no match" for the whole 30 s cache life.
-  if (!result.length && Date.now() - cache.at > 2000) refresh(cwd, onReady);
+  if (!result.length && Date.now() - c.at > 2000) refresh(cwd, onReady);
   if (completeCache.size > 200) completeCache.clear();
-  completeCache.set(key, {stamp: cache.at, result});
+  completeCache.set(key, {stamp: c.at, result});
   return result;
 }
 

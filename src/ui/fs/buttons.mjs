@@ -9,7 +9,7 @@
 // Each frame returns its regions ({y, x0, x1, id}); app.mjs maps a click to one.
 import {createRequire} from 'node:module';
 const require = createRequire(import.meta.url);
-const {c, width, strip} = require('../../tui/term.js');
+const {c, width, strip, cpCode} = require('../../tui/term.js');
 const {t} = require('../../i18n.js');
 const {LABELS} = require('../../policy.js');
 
@@ -28,18 +28,22 @@ export function findCols(plain, needle, from = 0) {
   return {x0, x1: x0 + width(needle), at: i};
 }
 
+const UNDERLINE_ESC_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\/y;
 // Insert SGR at display columns a (underline on) and b (off) of a styled line, without
 // touching its escape sequences or its width.
 export function underlineCols(line, a, b) {
   const s = String(line);
   let col = 0, out = '', opened = false, closed = false;
-  const ESC_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\/y;
   for (let i = 0; i < s.length;) {
-    if (s[i] === '\x1b') { ESC_RE.lastIndex = i; const m = ESC_RE.exec(s); if (m) { out += m[0]; i += m[0].length; continue; } }
-    const ch = String.fromCodePoint(s.codePointAt(i));
+    const u = s.charCodeAt(i);
+    if (u === 0x1b) { UNDERLINE_ESC_RE.lastIndex = i; const m = UNDERLINE_ESC_RE.exec(s); if (m) { out += m[0]; i += m[0].length; continue; } }
     if (!opened && col >= a) { out += '\x1b[4m'; opened = true; }
     if (opened && !closed && col >= b) { out += '\x1b[24m'; closed = true; }
-    out += ch; col += width(ch); i += ch.length;
+    if (u >= 0x20 && u < 0x7f) { out += s[i]; col++; i++; continue; }
+    const cp = s.codePointAt(i);
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = step === 2 ? s.slice(i, i + 2) : s[i];
+    out += ch; col += cpCode(cp, ch); i += step;
   }
   if (opened && !closed) out += '\x1b[24m';
   return out;
@@ -95,6 +99,12 @@ export function runButton(id, ctrl, {scrollToBottom} = {}) {
     }
     case 'account': return quiet(ctrl.submit?.('/account'));
     case 'usage': return quiet(ctrl.submit?.('/usage'));
-    default: return undefined;
+    default:
+      // An open menu's rows (app.mjs): a heading opens / closes its genre, an option is picked.
+      if (id.startsWith('menu-group:')) return ctrl.menuClick?.({kind: 'group', group: id.slice('menu-group:'.length)});
+      if (id.startsWith('menu-opt:')) return ctrl.menuClick?.({kind: 'opt', i: Number(id.slice('menu-opt:'.length))});
+      // An open panel's row (src/ui/panel.mjs): select it, run its action.
+      if (id.startsWith('panel-row:')) return ctrl.panelClick?.(Number(id.slice('panel-row:'.length)));
+      return undefined;
   }
 }

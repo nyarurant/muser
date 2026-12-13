@@ -33,6 +33,9 @@ const CONNECT_TIMEOUT_MS = 25_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 const PING_INTERVAL_MS = 20_000;
 const OPEN = 1;
+// Pre-encoded link.result buffers from _executeInvoke's size validation so
+// _sendResult reuses the Buffer instead of stringifying the payload twice.
+const encodedResultBuffers = new WeakMap();
 
 function safeError(code) {
   const error = new Error(code);
@@ -513,7 +516,7 @@ class NativeDevice extends EventEmitter {
   }
 
   _sendControlMessage(message, ws = this._ws) {
-    const body = encodeControlMessage(message);
+    const body = Buffer.isBuffer(message) ? message : encodeControlMessage(message);
     if (this._controlStreamId === null) throw safeError('connection_closed');
     const frames = this._encodeBodyChunk(this._controlStreamId, body, false);
     return this._sendFrames(frames, ws);
@@ -733,7 +736,8 @@ class NativeDevice extends EventEmitter {
       result = {ok: false, error: 'command_failed'};
     }
     try {
-      encodeControlMessage({method: 'link.result', id, ...result});
+      const encoded = encodeControlMessage({method: 'link.result', id, ...result});
+      encodedResultBuffers.set(result, {id, body: encoded});
     } catch {
       result = {ok: false, error: 'result_too_large'};
     }
@@ -758,7 +762,8 @@ class NativeDevice extends EventEmitter {
   // Returns true when a result (or its too-large fallback) was handed to the
   // transport, false when the send failed.
   async _sendResult(id, result) {
-    const message = {method: 'link.result', id, ...result};
+    const cached = result && typeof result === 'object' ? encodedResultBuffers.get(result) : null;
+    const message = cached && cached.id === id ? cached.body : {method: 'link.result', id, ...result};
     try {
       await this._sendControlMessage(message);
       return true;

@@ -4,11 +4,19 @@
 // that come back, so the two surfaces can never drift apart in wording.
 // Options are key=value words (max-tokens=, max-tasks=, at=, account=, cwd=,
 // wait=1) — bin/muser.js' global flag parser stays untouched that way.
+const path = require('node:path');
 const {t} = require('../i18n');
 const Q = require('./queue');
 const R = require('./run');
 
-function splitOpts(words) {
+const OPTIONS = {
+  add: ['account', 'cwd'],
+  start: ['max-tokens', 'max-tasks', 'at', 'account', 'wait', 'approval'],
+  config: ['approval'],
+};
+const OPTION_NAMES = new Set(Object.values(OPTIONS).flat());
+
+function splitOpts(words, sub) {
   const opts = {}, rest = [];
   // Only LEADING key=value words are options. Once the first non-option
   // word starts the prompt, every remaining word is prompt text verbatim
@@ -18,7 +26,17 @@ function splitOpts(words) {
   for (const w of words) {
     if (inOpts) {
       const m = /^([a-z][a-z-]*)=(.*)$/.exec(w);
-      if (m && ['max-tokens', 'max-tasks', 'at', 'account', 'cwd', 'wait', 'approval'].includes(m[1])) { opts[m[1]] = m[2]; continue; }
+      if (m && OPTION_NAMES.has(m[1])) {
+        const [, key, value] = m;
+        // A misspelled or dropped constraint must not turn into an
+        // immediate, unpinned or differently authorised night run.
+        if ((sub && !OPTIONS[sub].includes(key)) || Object.hasOwn(opts, key))
+          throw new Error(t('{flag} はこの使い方では使えません。使い方: muser --help', {flag: key + '='}));
+        if (!value.trim() && !key.startsWith('max-'))
+          throw new Error(t('{flag} には値が必要です。使い方: muser --help', {flag: key + '='}));
+        opts[key] = value;
+        continue;
+      }
       inOpts = false;
     }
     rest.push(w);
@@ -57,11 +75,19 @@ async function overnightCli(words, inj = {}) {
   const [sub = 'list', ...tail] = words;
   const settings = inj.settings || require('../settings');
   if (sub === 'add') {
-    const {opts, rest} = splitOpts(tail);
+    const {opts, rest} = splitOpts(tail, sub);
     // Through updateQueue (wave 15): the load-add-save happens under the
     // queue lock, so two adds at once — or an add while a run is saving —
     // can no longer erase each other.
-    const item = Q.updateQueue(queue => Q.addItem(queue, {prompt: rest.join(' '), cwd: opts.cwd || inj.cwd || process.cwd(), account: opts.account || inj.account || null, ...(inj.runGit ? {runGit: inj.runGit} : {})}), base);
+    // The folder's git check spawns git. Do it before taking the queue lock, so the lock is held
+    // only for load-add-save; when it fails, addItem repeats it under the lock and reports it.
+    const fields = {prompt: rest.join(' '), cwd: opts.cwd || '.', relativeTo: inj.cwd,
+      account: opts.account || inj.account || null, ...(inj.runGit ? {runGit: inj.runGit} : {})};
+    // The prompt's own checks first, with no git run and no lock (an empty queue: no duplicates yet).
+    Q.addItem({version: 1, items: []}, fields, {skipGitCheck: true});
+    let checked = false;
+    try { checked = require('../worktree-pool.js').isGitRepo({repoDir: path.resolve(inj.cwd || process.cwd(), String(fields.cwd)), ...(inj.runGit ? {runGit: inj.runGit} : {})}); } catch {}
+    const item = Q.updateQueue(queue => Q.addItem(queue, fields, checked ? {skipGitCheck: true} : {}), base);
     return {lines: [t('夜間作業に積みました: {id}', {id: item.id}), oneQueueLine(item)]};
   }
   if (sub === 'list') {
@@ -69,7 +95,7 @@ async function overnightCli(words, inj = {}) {
     return {lines: R.formatQueue(Q.loadQueue(base))};
   }
   if (sub === 'remove') {
-    if (tail.length !== 1) throw usageError();
+    if (tail.length !== 1 || typeof tail[0] !== 'string' || !tail[0].trim()) throw usageError();
     let item;
     try { item = Q.updateQueue(queue => { const found = Q.removeItem(queue, tail[0]); if (!found) throw new Error(t('その ID の頼みはありません: {id}', {id: tail[0]})); return found; }, base); }
     catch (e) { if (e.code === 'ambiguous') throw new Error(t('その ID にあてはまる頼みが複数あります。もう少し長く指定してください。')); throw e; }
@@ -86,8 +112,8 @@ async function overnightCli(words, inj = {}) {
     // Without an injected reader the real account pool answers, so the
     // estimate names the accounts like the design's common rule asks
     // (features-debug #37: bin passed nothing and the line vanished).
-    let statuses = [];
-    try { statuses = await (inj.statusesFn || R.defaultStatuses)(); } catch {}
+    const statuses = await R.readStatuses(inj.statusesFn || R.defaultStatuses, inj.statusesTimeoutMs);
+    if (!statuses) throw new Error(t('アカウント候補を確認できません。'));
     return {lines: R.formatEstimate(Q.estimate(queue, {statuses}), {maxTokens: settings.numberValue('overnightTokenCap'), maxTasks: settings.numberValue('overnightMaxTasks')})};
   }
   if (sub === 'report') {
@@ -95,22 +121,25 @@ async function overnightCli(words, inj = {}) {
     return {lines: R.formatReport(R.loadLatestReport(base))};
   }
   if (sub === 'config') {
-    const {opts, rest} = splitOpts(tail);
+    const {opts, rest} = splitOpts(tail, sub);
     if (rest.length) throw usageError();
-    if (opts.approval) settings.setOvernightApproval(opts.approval);
+    if (opts.approval) {
+      R.approvalMode(opts.approval);
+      settings.setOvernightApproval(opts.approval);
+    }
     return {lines: [t('夜間作業の設定: 承認={approval} / トークン上限={tokens} / 件数上限={tasks}', {approval: settings.overnightApproval(), tokens: settings.numberValue('overnightTokenCap') || t('なし'), tasks: settings.numberValue('overnightMaxTasks') || t('なし')})]};
   }
   if (sub === 'start') {
-    const {opts, rest} = splitOpts(tail);
+    const {opts, rest} = splitOpts(tail, sub);
     if (rest.length) throw usageError();
-    const queue = Q.loadQueue(base);
-    let statuses = [];
-    try { statuses = await (inj.statusesFn || R.defaultStatuses)(); } catch {}
+    if (opts.wait !== undefined && !['0', '1'].includes(opts.wait))
+      throw new Error(t('{flag} は {choices} のいずれかを指定してください。', {flag: 'wait=', choices: '0 / 1'}));
     const caps = {maxTokens: opts['max-tokens'] !== undefined ? parseCap(opts['max-tokens'], 'max-tokens=') : settings.numberValue('overnightTokenCap'), maxTasks: opts['max-tasks'] !== undefined ? parseCap(opts['max-tasks'], 'max-tasks=') : settings.numberValue('overnightMaxTasks')};
     if (!Number.isFinite(caps.maxTokens) || !Number.isFinite(caps.maxTasks)) throw usageError();
-    const head = R.formatEstimate(Q.estimate(queue, {statuses}), caps);
     const report = await R.runOvernight({...base, ...(inj.statusesFn ? {statusesFn: inj.statusesFn} : {}), ...inj.run, approval: opts.approval || settings.overnightApproval(), account: opts.account || inj.account || null, maxTokens: caps.maxTokens, maxTasks: caps.maxTasks, at: parseAt(opts.at), waitForReset: opts.wait === '1'});
-    return {lines: [...head, ...R.formatReport(report)], report};
+    // The run already took its estimate before dispatch. Do not perform a
+    // second unbounded inventory outside the run lock just for the header.
+    return {lines: [...R.formatEstimate(report.estimate, caps), ...R.formatReport(report)], report};
   }
   throw usageError();
 }

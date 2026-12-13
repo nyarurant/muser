@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PackageId>MuseProxy</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Send HTTP through the Muse browser proxy (needs muser)</Description>
+  </PropertyGroup>
+</Project>

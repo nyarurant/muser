@@ -131,11 +131,12 @@ function migrateLegacyDir(root, id) {
 // share switch or a fresh first commit is picked up almost at once, and
 // setShared invalidates its repo's entries itself.
 const ctxCache = new Map();
-const CTX_TTL_MS = 1000;
+const CTX_TTL_MS = 15000;
+const CTX_NO_COMMIT_TTL_MS = 1000;
 function repoContext(cwd) {
   const cacheKey = path.resolve(cwd || '.');
   const hit = ctxCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < CTX_TTL_MS) return hit.ctx;
+  if (hit && Date.now() - hit.at < hit.ttl) return hit.ctx;
   const root = repoRoot(cwd);
   const id = repoId(root);
   migrateLegacyDir(root, id);
@@ -144,7 +145,8 @@ function repoContext(cwd) {
   const sharedFile = path.join(root, '.muser', 'lore.jsonl');
   const shared = loadStateFile(path.join(dir, 'state.json')).shared === true;
   const ctx = {root, id, dir, localFile, sharedFile, shared, file: shared ? sharedFile : localFile};
-  ctxCache.set(cacheKey, {at: Date.now(), ctx});
+  const ttl = /^dir-/.test(id) ? CTX_NO_COMMIT_TTL_MS : CTX_TTL_MS;
+  ctxCache.set(cacheKey, {at: Date.now(), ttl, ctx});
   return ctx;
 }
 function invalidateCtx(root) {
@@ -305,8 +307,13 @@ function editAnchor(lines, range, afterHash) {
   if (!lines || !range) return fallback;
   if (!afterHash) return anchor(lines, range.start, range.end);
   const len = range.end - range.start + 1;
-  if (len < 1) return fallback;
+  if (len < 1 || len > lines.length) return fallback;
+  // Fast path: check the recorded range first before scanning from line 1.
+  if (range.start >= 1 && range.start + len - 1 <= lines.length) {
+    if (hashText(lines.slice(range.start - 1, range.start + len - 1).join('\n')) === afterHash) return anchor(lines, range.start, range.start + len - 1);
+  }
   for (let s = 1; s + len - 1 <= lines.length; s++) {
+    if (s === range.start) continue;
     if (hashText(lines.slice(s - 1, s + len - 1).join('\n')) === afterHash) return anchor(lines, s, s + len - 1);
   }
   return fallback;
@@ -334,7 +341,15 @@ function sliceChanged(rec, lines, s, e) {
 // block or bracket occurs more than once, the match nearest the recorded
 // place wins — the first occurrence used to win even when an identical
 // copy sat far away and the real one had only drifted a line or two.
-function locate(rec, lines) {
+function exactFirstLineFilter(storedLines, expectedLen, expectedHash) {
+  if (!Array.isArray(storedLines) || storedLines.length !== expectedLen || !expectedLen) return null;
+  // Mathematically exact: if storedLines itself hashes to expectedHash, any
+  // matching window's first line MUST equal storedLines[0] after NFC folding.
+  if (hashText(storedLines.join('\n')) !== expectedHash) return null;
+  const raw = String(storedLines[0]);
+  return {raw, nfc: raw.normalize('NFC')};
+}
+function locate(rec, lines, fileInfo = null) {
   const lost = {status: 'lost', start: rec.start, end: rec.end};
   if (!lines || !rec.start || rec.end < rec.start) return lost;
   const len = rec.end - rec.start + 1;
@@ -346,9 +361,17 @@ function locate(rec, lines) {
     // or context. While the file is still exactly that edit's result, the
     // recorded range is where the edit left it — found, at its place.
     // Once the file moves on, no step finds it and it is honestly lost.
-    if (lines.length && hashText(lines.join('\n')) === rec.hash) return {status: 'exact', start: rec.start, end: rec.end};
+    if (lines.length) {
+      const fullHash = fileInfo ? (fileInfo.fullHash ?? (fileInfo.fullHash = hashText(lines.join('\n')))) : hashText(lines.join('\n'));
+      if (fullHash === rec.hash) return {status: 'exact', start: rec.start, end: rec.end};
+    }
+    const first = exactFirstLineFilter(rec.text, len, rec.hash);
     let best = null;
     for (let s = 1; s + len - 1 <= lines.length; s++) {
+      if (first) {
+        const cand = lines[s - 1];
+        if (cand !== first.raw && cand.normalize('NFC') !== first.nfc) continue;
+      }
       if (hashText(lines.slice(s - 1, s + len - 1).join('\n')) === rec.hash && (best === null || Math.abs(s - rec.start) < Math.abs(best - rec.start))) best = s;
     }
     if (best !== null) return {status: 'moved', start: best, end: best + len - 1};
@@ -448,6 +471,21 @@ function readFileRecords(file) {
 // lives only on the in-memory copies readRecords returns; the writers
 // (forget / setHunchState) go through readFileRecords, so it is never
 // persisted back to disk.
+const fileRecordsCache = new Map();
+const FILE_RECORDS_CACHE_MAX = 32;
+function fileStampOf(file) {
+  try { const st = fs.statSync(file, {bigint: true}); return st.ino + ':' + st.size + ':' + st.mtimeNs + ':' + st.ctimeNs; } catch { return null; }
+}
+function readFileRecordsCached(file) {
+  const stamp = fileStampOf(file);
+  if (!stamp) { fileRecordsCache.delete(file); return []; }
+  const hit = fileRecordsCache.get(file);
+  if (hit && hit.stamp === stamp) return hit.records;
+  const records = readFileRecords(file);
+  if (fileRecordsCache.size >= FILE_RECORDS_CACHE_MAX && !fileRecordsCache.has(file)) fileRecordsCache.delete(fileRecordsCache.keys().next().value);
+  fileRecordsCache.set(file, {stamp, records});
+  return records;
+}
 function readRecords(cwd) {
   const ctx = repoContext(cwd);
   // The forgotten tombstones (state.forgotten) apply HERE, on every read,
@@ -459,9 +497,9 @@ function readRecords(cwd) {
   const forgotten = new Set(loadForgotten(ctx));
   const seen = new Set(), out = [];
   for (const [f, origin] of [[ctx.localFile, 'local'], [ctx.sharedFile, 'shared']]) {
-    for (const r of readFileRecords(f)) {
+    for (const r of readFileRecordsCached(f)) {
       if (forgotten.size && ((r.key && forgotten.has(r.key)) || forgotten.has('id:' + r.id))) continue;
-      if (!seen.has(r.id)) { seen.add(r.id); r.origin = origin; r.shared = origin === 'shared'; out.push(r); }
+      if (!seen.has(r.id)) { seen.add(r.id); out.push({...r, origin, shared: origin === 'shared'}); }
     }
   }
   return out;
@@ -617,17 +655,44 @@ function setHunchState(cwd, id, state) {
 
 // --- queries --------------------------------------------------------------------
 function isTestPath(rel) { return /(^|\/)(tests?|__tests__|spec)(\/|$)/.test(rel) || /\.(test|spec)\.[cm]?[jt]sx?$/.test(rel); }
+const fileLocateCache = new Map();
+const FILE_LOCATE_CACHE_MAX = 32;
+function getFileLocateEntry(abs) {
+  const stamp = fileStampOf(abs);
+  if (!stamp) { fileLocateCache.delete(abs); return {lines: null, fullHash: null, byRec: null}; }
+  const hit = fileLocateCache.get(abs);
+  if (hit && hit.stamp === stamp) {
+    fileLocateCache.delete(abs);
+    fileLocateCache.set(abs, hit);
+    return hit;
+  }
+  const entry = {stamp, lines: readLines(abs), fullHash: null, byRec: new Map()};
+  if (fileLocateCache.size >= FILE_LOCATE_CACHE_MAX) fileLocateCache.delete(fileLocateCache.keys().next().value);
+  fileLocateCache.set(abs, entry);
+  return entry;
+}
+function recLocateKey(rec) {
+  return (rec.id || '') + ':' + (rec.start || 0) + ':' + (rec.end || 0) + ':' + (rec.hash || '');
+}
 function located(records, cwd) {
   const ctx = repoContext(cwd);
-  // One read per file per call: a file's current lines are read once and
-  // shared by every record anchored in it (notesFor / storyFor locate a
-  // whole file's records at once), keyed by the resolved absolute path so
-  // different spellings of the same path share the one read.
-  const cache = new Map();
+  // One read per file per call (and cached by file mtime/size/ino across calls):
+  // a file's current lines and computed locations are shared across every record
+  // anchored in it until the file changes on disk.
+  const perCall = new Map();
   return records.map(rec => {
     const key = path.resolve(ctx.root, rec.path || '');
-    if (!cache.has(key)) cache.set(key, readLines(key));
-    return {rec, loc: locate(rec, cache.get(key))};
+    let info = perCall.get(key);
+    if (!info) { info = getFileLocateEntry(key); perCall.set(key, info); }
+    if (info.byRec && rec.id) {
+      const rk = recLocateKey(rec);
+      const cached = info.byRec.get(rk);
+      if (cached) return {rec, loc: {...cached}};
+      const loc = locate(rec, info.lines, info);
+      if (info.byRec.size < 256) info.byRec.set(rk, loc);
+      return {rec, loc: {...loc}};
+    }
+    return {rec, loc: locate(rec, info.lines, info)};
   });
 }
 function whyFor(cwd, file, line, {limit = 3} = {}) {
@@ -696,14 +761,21 @@ function attachText(cwd, file, range) {
 function graveResemblance(cwd, file, newText) {
   const ctx = repoContext(cwd);
   const rel = relOf(ctx.root, String(file || ''));
+  const graves = readRecords(cwd).filter(r => r.kind === 'grave' && r.path === rel);
+  if (!graves.length) return null;
   // The whole new text is scanned, not just its head: a block written back
   // deep in a file is still a write-back. (The input is sanity-capped so a
   // pathological paste cannot make this scan unbounded.)
   const newLines = cleanLines(String(newText || '').slice(0, 2000000).split(/\r?\n/), 20000, 1e9);
   const newSet = new Set(newLines.map(l => l.trim()).filter(Boolean));
-  for (const g of readRecords(cwd).filter(r => r.kind === 'grave' && r.path === rel)) {
+  for (const g of graves) {
     if (g.deletedHash && g.deletedLines > 0) {
+      const first = exactFirstLineFilter(g.linesText, g.deletedLines, g.deletedHash);
       for (let s = 0; s + g.deletedLines <= newLines.length; s++) {
+        if (first) {
+          const cand = newLines[s];
+          if (cand !== first.raw && cand.normalize('NFC') !== first.nfc) continue;
+        }
         if (hashText(newLines.slice(s, s + g.deletedLines).join('\n')) === g.deletedHash) return {grave: g, how: 'hash', score: 1};
       }
     }
@@ -776,17 +848,53 @@ function formatRecord(rec, loc) {
 }
 
 // --- the work log (read side only; the writer is another branch) ----------------
+// Per-file parse cache keyed by (fullPath -> {stamp, events}): avoids re-reading
+// and re-parsing 30 days of unchanged .jsonl files on every write-turn sync.
+const WORKLOG_PARSE_CACHE_MAX = 128;
+const WORKLOG_PARSE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const worklogParseCache = new Map();
+let worklogParseCacheBytes = 0;
+function cacheWorklogParse(full, stamp, events, bytes) {
+  const prev = worklogParseCache.get(full);
+  if (prev) { worklogParseCacheBytes -= prev.bytes; worklogParseCache.delete(full); }
+  if (bytes > WORKLOG_PARSE_CACHE_MAX_BYTES / 2) return;
+  while (worklogParseCache.size >= WORKLOG_PARSE_CACHE_MAX || worklogParseCacheBytes + bytes > WORKLOG_PARSE_CACHE_MAX_BYTES) {
+    const oldestKey = worklogParseCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    worklogParseCacheBytes -= worklogParseCache.get(oldestKey).bytes;
+    worklogParseCache.delete(oldestKey);
+  }
+  worklogParseCache.set(full, {stamp, events, bytes});
+  worklogParseCacheBytes += bytes;
+}
 function readWorklogEvents(dir = worklogDir()) {
   let names = [];
   try { names = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort(); } catch { return []; }
   const events = [];
   for (const name of names) {
+    const full = path.join(dir, name);
+    let stamp = null;
+    try { const st = fs.statSync(full, {bigint: true}); stamp = st.ino + ':' + st.size + ':' + st.mtimeNs + ':' + st.ctimeNs; } catch { continue; }
+    const hit = worklogParseCache.get(full);
+    if (hit && hit.stamp === stamp) {
+      // Refresh LRU order.
+      worklogParseCache.delete(full);
+      worklogParseCache.set(full, hit);
+      for (let i = 0; i < hit.events.length; i++) events.push(hit.events[i]);
+      continue;
+    }
     let raw = '';
-    try { raw = fs.readFileSync(path.join(dir, name), 'utf8'); } catch { continue; }
-    raw.split('\n').forEach((line, i) => {
-      if (!line.trim()) return;
-      try { const e = JSON.parse(line); const kind = e && (typeof e.event === 'string' ? e.event : typeof e.type === 'string' ? e.type : null); if (kind) events.push({...e, type: kind, _conv: decodeId(name.replace(/\.jsonl$/, '')), _idx: i}); } catch {}
-    });
+    try { raw = fs.readFileSync(full, 'utf8'); } catch { continue; }
+    const conv = decodeId(name.replace(/\.jsonl$/, ''));
+    const parsed = [];
+    const lines = raw.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      try { const e = JSON.parse(line); const kind = e && (typeof e.event === 'string' ? e.event : typeof e.type === 'string' ? e.type : null); if (kind) parsed.push({...e, type: kind, _conv: conv, _idx: i}); } catch {}
+    }
+    cacheWorklogParse(full, stamp, parsed, raw.length);
+    for (let i = 0; i < parsed.length; i++) events.push(parsed[i]);
   }
   return events;
 }
@@ -865,23 +973,41 @@ function syncFromWorklog(cwd, {dir = worklogDir()} = {}) {
       const tn = turns.get(e._turn) || {agent: '', request: '', reply: ''};
       return {e, rel, tn, range: editRange(e), at: typeof e.at === 'string' ? e.at : undefined, base: path.posix.basename(rel)};
     }).filter(x => isLocalRel(x.rel) && !isSensitive(x.rel));
+    const linesCache = new Map();
+    const getLines = rel => {
+      if (linesCache.has(rel)) return linesCache.get(rel);
+      const ls = readLines(path.join(ctx.root, rel));
+      linesCache.set(rel, ls);
+      return ls;
+    };
     for (const x of prepared) {
+      const whyKey = 'why|' + x.rel + '|' + (x.e.afterHash || '') + '|' + (x.at || '') + '|' + x.e._idx;
+      const needWhy = !known.has(whyKey);
+      const removed = diffRemovedLines(x.e.diff);
+      const removedCount = Number.isSafeInteger(x.e.removed) ? x.e.removed : Number.isSafeInteger(x.e.removedLines) ? x.e.removedLines : removed.length;
+      const mayGrave = removedCount >= GRAVE_MIN_LINES || x.e.block === true;
+      // Compute grave key eagerly when possible so already-known edits skip readLines() + editAnchor() completely.
+      let deleted = null, deletedHash = null, graveKey = null;
+      if (mayGrave) {
+        deleted = cleanLines(removed, 200);
+        if (!deleted.length) { const blob = blobText(dir, x.e.beforeHash); if (blob != null && !x.e.afterHash) deleted = cleanLines(blob.split(/\r?\n/), 200); }
+        if (deleted.length) {
+          deletedHash = hashText(deleted.join('\n'));
+          graveKey = 'grave|' + x.rel + '|' + deletedHash + '|' + (x.at || '') + '|' + x.e._idx;
+        }
+      }
+      const needGrave = !!(graveKey && !known.has(graveKey));
+      if (!needWhy && !needGrave) continue;
       const reason = pickReason(x.tn.reply, x.base) || x.tn.request;
       // why ranges are anchored against the file as it stands now, but only
       // a window whose hash is the edit's afterHash may be adopted as the
       // anchor (see editAnchor); when it is no longer there the record is
       // kept with no adopted content, so it locates as 'lost', not 'exact'.
-      const lines = readLines(path.join(ctx.root, x.rel));
+      const lines = getLines(x.rel);
       const a = editAnchor(lines, x.range, x.e.afterHash);
-      push(newRecord('why', {path: x.rel, ...a, at: x.at || new Date().toISOString(), turn: x.e._turn || undefined, session: conv, agent: clean(x.e.agent || x.tn.agent, 40), request: x.tn.request, reason, key: 'why|' + x.rel + '|' + (x.e.afterHash || '') + '|' + (x.at || '') + '|' + x.e._idx}));
+      if (needWhy) push(newRecord('why', {path: x.rel, ...a, at: x.at || new Date().toISOString(), turn: x.e._turn || undefined, session: conv, agent: clean(x.e.agent || x.tn.agent, 40), request: x.tn.request, reason, key: whyKey}));
       // grave: 10+ removed lines, or the edit says a whole block went away.
-      const removed = diffRemovedLines(x.e.diff);
-      const removedCount = Number.isSafeInteger(x.e.removed) ? x.e.removed : Number.isSafeInteger(x.e.removedLines) ? x.e.removedLines : removed.length;
-      if (removedCount >= GRAVE_MIN_LINES || x.e.block === true) {
-        let deleted = cleanLines(removed, 200);
-        if (!deleted.length) { const blob = blobText(dir, x.e.beforeHash); if (blob != null && !x.e.afterHash) deleted = cleanLines(blob.split(/\r?\n/), 200); }
-        if (deleted.length) push(newRecord('grave', {path: x.rel, ...a, at: x.at || new Date().toISOString(), deletedHash: hashText(deleted.join('\n')), deletedLines: deleted.length, head: deleted.slice(0, 3).join('\n'), linesText: deleted.slice(0, 50), reason, session: conv, key: 'grave|' + x.rel + '|' + hashText(deleted.join('\n')) + '|' + (x.at || '') + '|' + x.e._idx}));
-      }
+      if (needGrave) push(newRecord('grave', {path: x.rel, ...a, at: x.at || new Date().toISOString(), deletedHash, deletedLines: deleted.length, head: deleted.slice(0, 3).join('\n'), linesText: deleted.slice(0, 50), reason, session: conv, key: graveKey}));
     }
     // scar: a turn that touched both a test file and a non-test file fixed
     // something; the non-test edits are the scar, the test file guards them.

@@ -79,6 +79,105 @@ function tmpDir(t) { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'muser-cw
 
 // ---- SessionsHost ---------------------------------------------------------------
 
+test('automatic update: recheck all conversations after discovery; never drop pending work', async t => {
+  const {host} = makeHost(t);
+  host.addPrepared({...makePair('A'), isDefault: true});
+  const {controller} = host.addPrepared(makePair('B'));
+  let stops = 0;
+  const {server} = makeServer(t, host, {onStop: () => { stops++; }});
+  await server.start();
+  const info = async () => (await call(server, 'GET', '/api/server', {headers: AUTH})).json();
+  const idle = await info();
+  assert.equal(idle.canStopForUpdate, true);
+  const identity = {pid: idle.pid, startedAt: idle.startedAt};
+  const stop = async (body = identity) => (await call(server, 'POST', '/api/server/stop-if-idle', {headers: AUTH, body})).status;
+  assert.equal(await stop({}), 409);
+  assert.equal(await stop({...identity, startedAt: identity.startedAt + 1}), 409);
+  assert.equal(await stop({...identity, pid: identity.pid + 1}), 409);
+  const original = controller.s;
+  for (const patch of [
+    {question: {}}, {shells: [{running: true}]}, {queue: ['sent while updating']},
+    {busy: true}, {approval: {}}, {agents: [{state: 'starting'}]}, {menu: {}},
+    {limitInput: {}}, {reasonFor: {}}, {promptFor: {}}, {addFlow: {}},
+    {running: {}}, {bangRunning: {}}, {queue: undefined},
+  ]) {
+    controller.s = {...original, ...patch};
+    assert.equal((await info()).canStopForUpdate, false, Object.keys(patch)[0]);
+    assert.equal(await stop(), 409, 'the previously idle snapshot must not authorize a stop');
+  }
+  controller.s = original;
+  controller.pending = [{}];
+  assert.equal(await stop(), 409);
+  controller.pending = [];
+  assert.equal(stops, 0);
+  assert.equal(await stop(), 200);
+  assert.equal(await stop(), 503, 'no second stop after shutdown has been accepted');
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(stops, 1);
+});
+
+test('automatic update: scheduled and background jobs veto a stale idle decision until they finish', async t => {
+  const {host} = makeHost(t, {idleMs: 1000, sweepMs: 0, maxOpen: 2});
+  host.addPrepared({...makePair('A'), isDefault: true});
+  const entry = host.addPrepared(makePair('B'));
+  let stops = 0;
+  const {server} = makeServer(t, host, {onStop: () => { stops++; }});
+  await server.start();
+  const info = async () => (await call(server, 'GET', '/api/server', {headers: AUTH})).json();
+  const idle = await info();
+  const body = {pid: idle.pid, startedAt: idle.startedAt};
+  const stop = async () => (await call(server, 'POST', '/api/server/stop-if-idle', {headers: AUTH, body})).status;
+  assert.equal(idle.canStopForUpdate, true);
+  for (const flag of ['overnightRun', 'raceRun', 'huntRunning']) {
+    entry.controller[flag] = true;
+    entry.lastUsedAt = Date.now() - 3000;
+    const active = await info();
+    assert.equal(active.sessions.find(row => row.id === entry.id).busy, false, 'chat remains usable');
+    assert.equal(active.canStopForUpdate, false, flag);
+    assert.equal(await stop(), 409, 'check again after a job starts');
+    assert.throws(() => host.close(entry.id), {status: 409});
+    assert.throws(() => host.assertCapRoom(), {status: 409});
+    assert.deepEqual(host.closeIdle(), []);
+    entry.controller[flag] = false;
+    assert.equal((await info()).canStopForUpdate, true);
+  }
+  assert.equal(stops, 0);
+  assert.deepEqual(host.closeIdle(), [entry.id]);
+  assert.equal(await stop(), 200);
+});
+
+test('automatic update: protected while opening a conversation or reading an incoming send', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const {host} = makeHost(t, {create: async () => { await gate; return makePair('B'); }});
+  host.addPrepared({...makePair('A'), isDefault: true});
+  const {server} = makeServer(t, host, {onStop: () => assert.fail('unexpected stop')});
+  await server.start();
+  const opening = host.openNew({cwd: tmpDir(t)});
+  try { assert.equal(server.canStopForUpdate(), false); }
+  finally { release(); }
+  await opening;
+  assert.equal(server.canStopForUpdate(), true);
+
+  const original = server.readBody.bind(server);
+  let unblock, signal;
+  const blocked = new Promise(resolve => { unblock = resolve; });
+  const started = new Promise(resolve => { signal = resolve; });
+  server.readBody = async (req, res) => {
+    if (req.url === '/api/send') { signal(); await blocked; }
+    return original(req, res);
+  };
+  const send = call(server, 'POST', '/api/send', {headers: AUTH, body: {text: 'hello'}});
+  await started;
+  try {
+    assert.equal(server.canStopForUpdate(), false);
+    const body = {pid: process.pid, startedAt: server.startedAt};
+    assert.equal((await call(server, 'POST', '/api/server/stop-if-idle', {headers: AUTH, body})).status, 409);
+  } finally { unblock(); }
+  assert.equal((await send).status, 202);
+  assert.equal(server.canStopForUpdate(), true);
+});
+
 test('host: cap closes the least recently used idle conversation; the default is exempt', async t => {
   const {host, made} = makeHost(t, {maxOpen: 3});
   const def = host.addPrepared({...makePair('C:\\a'), isDefault: true});

@@ -8,7 +8,7 @@
 // fixed now whose spinTick is a multiple of 10 (e.g. 1700000000000) for the
 // spinner glyph to agree.
 import {createRequire} from 'node:module';
-import {c, SPIN, THINKING_WORDS, spinnerWord, spinTick, elapsed, truncateEnd} from '../primitives.mjs';
+import {c, SPIN, THINKING_WORDS, spinnerWord, spinTick, elapsed, truncateEnd, oneLine} from '../primitives.mjs';
 const require = createRequire(import.meta.url);
 const {t} = require('../../../../i18n.js');
 const {switchValue} = require('../../../../settings.js');
@@ -21,7 +21,7 @@ export function drawAgentCards(s, ctx) {
   const room = Math.max(3, (ctx?.rows ?? 30) - 20);
   const compact = list.length * 2 > room;
   const working = list.some(x => x.state === 'working');
-  const n = working && switchValue('motion') ? spinTick(now) : 0;
+  const n = working && switchValue('motion', ctx?.switches) ? spinTick(now) : 0;
   const shown = [...list].sort((x, y) => (y.state === 'working') - (x.state === 'working')).slice(0, list.length > room ? room - 1 : room);
   const words = s?.agentWords;
   const out = [''];
@@ -29,8 +29,8 @@ export function drawAgentCards(s, ctx) {
     const isWorking = x.state === 'working';
     const mark = isWorking ? c.accent(SPIN[(n + (x.tag?.length ?? 0)) % SPIN.length]) : x.state === 'done' ? c.green('✓') : x.state === 'stopped' ? c.yellow('■') : c.red('✗');
     const last = String(x.text || '').trim().split('\n').pop() || '';
-    const what = isWorking ? (x.lastTool ? c.gray(x.lastTool) : c.gray(words?.[x.tag] ? words[x.tag] + '…' : spinnerWord(THINKING_WORDS, x.started))) : c.faint(x.state === 'done' ? t('完了') : x.state === 'stopped' ? t('停止') : t('失敗'));
-    const header = mark + ' ' + c.bold(x.tag ?? '') + c.faint(' ' + (x.type || '')) + ' ' + (x.title ?? '') + c.faint('  ' + elapsed((isWorking ? now : x.ended) - x.started)) + '  ' + what;
+    const what = isWorking ? (x.lastTool ? c.gray(oneLine(x.lastTool)) : c.gray(words?.[x.tag] ? words[x.tag] + '…' : spinnerWord(THINKING_WORDS, x.started))) : c.faint(x.state === 'done' ? t('完了') : x.state === 'stopped' ? t('停止') : t('失敗'));
+    const header = mark + ' ' + c.bold(x.tag ?? '') + c.faint(' ' + (x.type || '')) + ' ' + oneLine(x.title ?? '') + c.faint('  ' + elapsed((isWorking ? now : x.ended) - x.started)) + '  ' + what;
     out.push(truncateEnd(header, W));
     if (isWorking && last && !compact) out.push(truncateEnd(c.faint('   ' + last), W));
   }

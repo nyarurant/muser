@@ -78,9 +78,10 @@ test('/debug advertises log, mem and heap; /debug mem notes the breakdown; a bad
   ctrl.push({type: 'tool', call: {command: 'code.write', params: {content: 'z'.repeat(500)}}});
   ctrl.outputs.push({id: '1', at: Date.now(), command: 'system.run', summary: '', text: 'q'.repeat(123)});
   ctrl.slash('/debug mem');
-  const note = ctrl.get().entries.at(-1);
-  assert.equal(note.type, 'note');
-  const text = note.lines.join('\n');
+  // 2026-12-12: in a terminal window the breakdown opens as a panel (src/ui/panel.mjs).
+  const panel = ctrl.get().panel;
+  assert.ok(panel, 'the breakdown is a panel');
+  const text = panel.rows.filter(r => r.t === 'text').map(r => r.text).join('\n');
   assert.match(text, /memory \(process\.memoryUsage\):/);
   assert.match(text, /heapUsed \d+\.\d MB/);
   assert.match(text, /tool: 1, ~\d+ chars/);

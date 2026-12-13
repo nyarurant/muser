@@ -189,9 +189,10 @@ test('w12 guidance: the Server completion resumes this folder conversation, with
   const withId = new Controller({agent: new FakeAgent(), museName: 'm', version: '0.3.1', onExit() {}});
   await withId.runUpdate();
   let last = withId.get().entries.at(-1).lines.join(' ');
-  assert.match(last, /このフォルダーの直前の会話の続きから再開するには: muser resume sess-w12/);
+  assert.match(last, /このフォルダーの直前の会話（ID: sess-w12）は \/resume で開き直せます/);
+  assert.ok(!last.includes('muser resume'), 'no terminal command: /resume works in every window');
   const noId = new Controller({agent: new FakeAgent({turns: 0}), museName: 'm', version: '0.3.1', onExit() {}});
   await noId.runUpdate();
   last = noId.get().entries.at(-1).lines.join(' ');
-  assert.match(last, /このフォルダーの直前の会話は、muser -c で開き直すと再開できます/, 'with no ID the guidance falls back to the folder resume instead of vanishing');
+  assert.match(last, /このフォルダーの直前の会話は \/resume で開き直せます/, 'with no ID the guidance falls back to the folder resume instead of vanishing');
 });

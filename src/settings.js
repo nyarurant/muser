@@ -148,11 +148,12 @@ function envOverride(name) {
   if (d.env2 && config.envBool(process.env[d.env2]) !== null) return d.env2;
   return null;
 }
-function switchValue(name) { const o = envOverride(name), d = SWITCHES[name]; if (!o) return savedSwitches()[name]; const base = o === d.env2 ? d.env2Value : d.envValue; return !d.any && config.envBool(process.env[o]) === false ? !base : base; }
+function snapshot() { return savedSwitches(); }
+function switchValue(name, saved) { const o = envOverride(name), d = SWITCHES[name]; if (!o) return (saved || savedSwitches())[name]; const base = o === d.env2 ? d.env2Value : d.envValue; return !d.any && config.envBool(process.env[o]) === false ? !base : base; }
 // What config.json holds, whatever an environment variable says now: /settings flips THIS. It
 // flipped the value in effect, so under MUSER_NO_BELL=1 every press saved "on" and the saved
 // value could never be turned off again.
-function savedValue(name) { return savedSwitches()[name]; }
+function savedValue(name, saved) { return (saved || savedSwitches())[name]; }
 // c27 #7: after a save, the setters used to assign their value straight
 // into the cache (`savedSwitches()[name] = ...`). If another window's save
 // landed between this window's config.update and that assignment,
@@ -172,7 +173,7 @@ function reloadSwitches() { cache = null; cacheStamp = undefined; }
 // The env value is clamped to the same range setNumber and the saved-value read enforce:
 // it used to be floored and raised to the minimum but never lowered to the maximum, so a
 // mistyped MUSER_MAX_TOOL_CALLS_PER_TURN (an extra zero) silently lifted the cap past it.
-function numberValue(name) { const o = envOverride(name); return o ? Math.min(NUMBERS[name].max, Math.max(NUMBERS[name].min, Math.floor(envNumber(process.env[o])))) : savedSwitches()[name]; }
+function numberValue(name, saved) { const o = envOverride(name); return o ? Math.min(NUMBERS[name].max, Math.max(NUMBERS[name].min, Math.floor(envNumber(process.env[o])))) : (saved || savedSwitches())[name]; }
 function setNumber(name, n, {save = true} = {}) {
   const d = NUMBERS[name];
   if (!d) throw new Error('Unknown setting ' + name);
@@ -184,11 +185,10 @@ function setNumber(name, n, {save = true} = {}) {
 // answers it: auto = go on if extra usage was bought, else hand over; extra = always go on;
 // handover = always hand over (when another account can take it); ask = wait for an answer.
 const QUOTA_FALLBACKS = ['auto', 'extra', 'handover', 'ask'];
-// Read from the file each time (the question comes rarely): the cached value missed a change
-// made in another window's /settings until this one restarted.
-function quotaFallback() {
-  try { const v = config.read().quotaFallback; if (QUOTA_FALLBACKS.includes(v)) return v; } catch {} // c27 #7: no cache assignment here either — a fresher write could land between the read and the assign
-  return savedSwitches().quotaFallback;
+// Read through the bigint-stat-cached savedSwitches so another window's
+// /settings change still lands immediately without re-reading config.json twice.
+function quotaFallback(saved) {
+  return (saved || savedSwitches()).quotaFallback;
 }
 function setQuotaFallback(v, {save = true} = {}) {
   if (!QUOTA_FALLBACKS.includes(v)) throw new Error('Unknown quota fallback ' + v);
@@ -237,7 +237,7 @@ function setDefaultMode(mode, {save = true} = {}) {
   else savedSwitches().defaultMode = mode;
 }
 
-module.exports = {validateAgentLimits, applyAgentLimits, SWITCHES, NUMBERS, switchValue, savedValue, setSwitch, envOverride, reloadSwitches, numberValue, setNumber, defaultMode, setDefaultMode, QUOTA_FALLBACKS, quotaFallback, setQuotaFallback, FOCUS_LOG_LEVELS, focusLogLevel, setFocusLogLevel, OVERNIGHT_APPROVALS, overnightApproval, setOvernightApproval};
+module.exports = {validateAgentLimits, applyAgentLimits, SWITCHES, NUMBERS, switchValue, snapshot, savedValue, setSwitch, envOverride, reloadSwitches, numberValue, setNumber, defaultMode, setDefaultMode, QUOTA_FALLBACKS, quotaFallback, setQuotaFallback, FOCUS_LOG_LEVELS, focusLogLevel, setFocusLogLevel, OVERNIGHT_APPROVALS, overnightApproval, setOvernightApproval};
 module.exports.envBool = config.envBool;
 module.exports.EXPECT_MODES = EXPECT_MODES;
 module.exports.expectMode = expectMode;

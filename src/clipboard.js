@@ -97,7 +97,9 @@ function isUnc(p) { return p.startsWith('\\\\') || p.startsWith('//'); }
 
 // A pasted string that is only one or more image paths (what dropping files into the terminal types).
 function pastedImagePaths(text) {
-  const parts = String(text).trim().match(/"[^"]+"|'[^']+'|\S+/g) || [];
+  const trimmed = String(text).trim();
+  if (!trimmed || trimmed.length > 8192 || !/\.(?:png|jpe?g|gif|webp|bmp)["']?$/i.test(trimmed)) return null;
+  const parts = trimmed.match(/"[^"]+"|'[^']+'|\S+/g) || [];
   const paths = parts.map(p => p.replace(/^["']|["']$/g, ''));
   return paths.length && paths.every(p => isImage(p) && path.isAbsolute(p) && !isUnc(p) && fs.existsSync(p)) ? paths : null;
 }

@@ -25,7 +25,7 @@
 import {createRequire} from 'node:module';
 import path from 'node:path';
 const require = createRequire(import.meta.url);
-const {c, width, strip, pad, ESC, rgb} = require('../../../tui/term.js');
+const {c, width, strip, pad, ESC, rgb, cpCode, clusterWidth} = require('../../../tui/term.js');
 const {t} = require('../../../i18n.js');
 const {LABELS} = require('../../../policy.js');
 export {c, width, strip, pad};
@@ -187,6 +187,7 @@ export function sgrApply(st, esc) {
 }
 export const sgrOpen = st => st.fg != null || st.bg != null || st.bold || st.dim || st.italic || st.under || st.strike || st.inverse;
 
+const CLUSTER_RE = /[\p{Mn}\p{Me}\p{Mc}\u200c\u200d\u20e3\ufe00-\ufe0f\u{1f1e6}-\u{1f1ff}\u{1f3fb}-\u{1f3ff}\u{e0020}-\u{e007f}]/u;
 function tokens(s) {
   const out = []; const str = String(s);
   const pushRun = run => {
@@ -198,19 +199,34 @@ function tokens(s) {
     // signs — was tokenised per code point and cellsOf gave the mark a cell of its
     // own (wave 10). The mark categories (Mn / Me / Mc) name them all at once;
     // ZWNJ joins clusters the same way ZWJ does.
-    if (graphemeSegmenter && /[\p{Mn}\p{Me}\p{Mc}\u200c\u200d\u20e3\ufe00-\ufe0f\u{1f1e6}-\u{1f1ff}\u{1f3fb}-\u{1f3ff}\u{e0020}-\u{e007f}]/u.test(run)) {
-      for (const {segment} of graphemeSegmenter.segment(run)) out.push(segment === '\t' ? {ch: segment, w: 0, tab: true} : {ch: segment, w: width(segment)});
+    if (graphemeSegmenter && CLUSTER_RE.test(run)) {
+      for (const {segment} of graphemeSegmenter.segment(run)) out.push(segment === '\t' ? {ch: segment, w: 0, tab: true} : {ch: segment, w: clusterWidth(segment)});
     } else {
-      for (const ch of run) out.push(ch === '\t' ? {ch, w: 0, tab: true} : {ch, w: width(ch)});
+      for (let i = 0; i < run.length; i++) {
+        const u = run.charCodeAt(i);
+        if (u >= 0x20 && u < 0x7f) { out.push({ch: run[i], w: 1}); continue; }
+        if (u === 9) { out.push({ch: '\t', w: 0, tab: true}); continue; }
+        if (u >= 0xd800 && u <= 0xdbff && i + 1 < run.length) {
+          const lo = run.charCodeAt(i + 1);
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            const ch = run.slice(i, i + 2);
+            out.push({ch, w: cpCode(((u - 0xd800) << 10) + (lo - 0xdc00) + 0x10000, ch)});
+            i++;
+            continue;
+          }
+        }
+        const ch = run[i];
+        out.push({ch, w: cpCode(u, ch)});
+      }
     }
   };
   let i = 0, runStart = 0;
-  while (i < str.length) {
-    if (str[i] === '\x1b') {
-      ANSI_AT.lastIndex = i; const m = ANSI_AT.exec(str);
-      if (m) { pushRun(str.slice(runStart, i)); out.push({esc: m[0]}); i += m[0].length; runStart = i; continue; }
-    }
-    i++;
+  for (;;) {
+    const escAt = str.indexOf('\x1b', i);
+    if (escAt < 0) break;
+    ANSI_AT.lastIndex = escAt; const m = ANSI_AT.exec(str);
+    if (m) { pushRun(str.slice(runStart, escAt)); out.push({esc: m[0]}); i = escAt + m[0].length; runStart = i; }
+    else i = escAt + 1;
   }
   pushRun(str.slice(runStart));
   return out;
@@ -252,15 +268,30 @@ export function cellsEqual(a, b) {
 // (wrap-ansi's restoreStylesAcrossRows). A row that is empty gets neither.
 // A style is reopened with the same escapes that opened it; a full reset (0m)
 // is used to close, which reads the same per cell as the per-style closes.
+const SGR_ONLY = /^\u001b\[[0-9;]*m$/;
 export function restoreStyles(text) {
-  const lines = String(text).split('\n');
-  let out = '', open = '', st = sgrState();
-  const sgr = /^\u001b\[[0-9;]*m$/;
+  const str = String(text);
+  if (str.indexOf('\x1b') === -1 || str.indexOf('\n') === -1) return str;
+  const lines = str.split('\n');
+  let out = '', open = '';
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    for (const t of tokens(line)) {
-      if (!t.esc || !sgr.test(t.esc)) continue;
-      if (t.esc === ESC + '0m') { open = ''; st = sgrState(); } else { open += t.esc; sgrApply(st, t.esc); }
+    if (line.indexOf('\x1b') !== -1) {
+      let pos = 0;
+      for (;;) {
+        const at = line.indexOf('\x1b', pos);
+        if (at < 0) break;
+        ANSI_AT.lastIndex = at;
+        const m = ANSI_AT.exec(line);
+        if (m) {
+          const esc = m[0];
+          if (SGR_ONLY.test(esc)) {
+            if (esc === ESC + '0m') open = '';
+            else open += esc;
+          }
+          pos = at + esc.length;
+        } else pos = at + 1;
+      }
     }
     out += line;
     if (i < lines.length - 1) {
@@ -285,21 +316,34 @@ export function restoreStyles(text) {
 //  - tabs expand to spaces first, as wrap-ansi does.
 export function wrapInk(s, max) {
   if (max < 8) max = 8;
-  let expanded = '';
-  {
-    let col = 0;
-    for (const t of tokens(String(s))) {
-      if (t.esc) { expanded += t.esc; continue; }
-      if (t.tab) { const n = 8 - (col % 8); expanded += ' '.repeat(n); col += n; continue; }
-      expanded += t.ch; col += tokenWidth(t, col);
-    }
+  const str = String(s);
+  const hasTab = str.indexOf('\t') !== -1;
+  const hasEsc = str.indexOf('\x1b') !== -1;
+  // Fast path: single-row text with no tabs that already fits in `max` cells.
+  if (!hasTab && width(str) <= max) {
+    return [str.endsWith(' ') ? str.replace(/ +$/, '') : str];
   }
   const words = [];
   let cur = {value: '', width: 0, toks: []};
-  for (const t of tokens(expanded)) {
-    if (t.esc) { cur.value += t.esc; cur.toks.push(t); continue; }
-    if (t.ch === ' ') { words.push(cur); cur = {value: '', width: 0, toks: []}; continue; }
-    cur.value += t.ch; cur.width += t.w; cur.toks.push(t);
+  if (hasTab) {
+    let col = 0;
+    for (const t of tokens(str)) {
+      if (t.esc) { cur.value += t.esc; cur.toks.push(t); continue; }
+      if (t.tab) {
+        const n = 8 - (col % 8);
+        for (let k = 0; k < n; k++) { words.push(cur); cur = {value: '', width: 0, toks: []}; }
+        col += n;
+        continue;
+      }
+      if (t.ch === ' ') { words.push(cur); cur = {value: '', width: 0, toks: []}; col += 1; continue; }
+      cur.value += t.ch; cur.width += t.w; cur.toks.push(t); col += t.w;
+    }
+  } else {
+    for (const t of tokens(str)) {
+      if (t.esc) { cur.value += t.esc; cur.toks.push(t); continue; }
+      if (t.ch === ' ') { words.push(cur); cur = {value: '', width: 0, toks: []}; continue; }
+      cur.value += t.ch; cur.width += t.w; cur.toks.push(t);
+    }
   }
   words.push(cur);
   const rows = [''];
@@ -315,8 +359,11 @@ export function wrapInk(s, max) {
       visible += tw;
       if (visible === max && i < wt.length - 1) { rows.push(''); visible = 0; }
     }
-    if (!visible && rows.at(-1).length > 0 && rows.length > 1) rows[rows.length - 2] += rows.pop();
-    return width(rows.at(-1));
+    if (!visible && rows[rows.length - 1].length > 0 && rows.length > 1) {
+      rows[rows.length - 2] += rows.pop();
+      return width(rows[rows.length - 1]);
+    }
+    return visible;
   };
   let isFirst = true;
   for (const word of words) {
@@ -339,7 +386,12 @@ export function wrapInk(s, max) {
     rows[rows.length - 1] += word.value;
     rowLength += word.width;
   }
-  return restoreStyles(rows.join('\n')).split('\n').map(row => (row.endsWith(' ') ? row.replace(/ +$/, '') : row));
+  const finalRows = rows.length > 1 && hasEsc ? restoreStyles(rows.join('\n')).split('\n') : rows;
+  for (let i = 0; i < finalRows.length; i++) {
+    const row = finalRows[i];
+    if (row.endsWith(' ')) finalRows[i] = row.replace(/ +$/, '');
+  }
+  return finalRows;
 }
 
 // Ink's truncate-end: cut to max-1 cells, then '…' in the style of the last
@@ -347,6 +399,11 @@ export function wrapInk(s, max) {
 // the style). Every escape after that character is dropped: a span that
 // starts at the cut does not reach the '…', and a reset after it does not
 // clear it either.
+// A header row is ONE screen row: a multi-line value (a `node -e` script as a tool's summary)
+// is shown with its line breaks as spaces. Left in, the break moved the fullscreen frame's
+// cursor down and the rest of the value overwrote the rows below (the composer's border).
+export const oneLine = s => String(s ?? '').replace(/[ \t]*[\r\n]+[ \t]*/g, ' ');
+
 export function truncateEnd(s, max) {
   if (width(s) <= max) return s;
   if (max <= 1) return '…';
@@ -359,6 +416,31 @@ export function truncateEnd(s, max) {
     out += pending.join('') + t.ch; pending.length = 0; w += tw;
   }
   return out + '…';
+}
+
+// Single-pass truncateEnd + hidden-grapheme count (for entries/md.mjs and
+// live/preview.mjs): avoids 4x redundant tokenization/segmentation passes.
+export function truncateEndWithHidden(s, max) {
+  const str = String(s ?? '');
+  if (width(str) <= max) return {text: str, hidden: 0};
+  const toks = tokens(str);
+  if (max <= 1) {
+    let total = 0;
+    for (let i = 0; i < toks.length; i++) if (!toks[i].esc) total++;
+    return {text: '…', hidden: total};
+  }
+  let w = 0, out = '', hidden = 0, cut = false;
+  const pending = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.esc) { if (!cut) pending.push(t.esc); continue; }
+    if (cut) { hidden++; continue; }
+    const tw = tokenWidth(t, w);
+    if (w + tw > max - 1) { cut = true; hidden++; continue; }
+    if (pending.length) { out += pending.join(''); pending.length = 0; }
+    out += t.ch; w += tw;
+  }
+  return {text: out + '…', hidden};
 }
 
 // A hanging-indent row (view.mjs Row): the prefix never shrinks; the text wraps
@@ -400,16 +482,73 @@ export const singleBox = (lines, opts) => box(lines, {...opts, round: false});
 
 // Wraps the buffer by display cells so the caret position is exact
 // (view.mjs layout(), same code). Returns {lines, cur: {row, col}}.
-export function layout(text, pos, max) {
-  const lines = [''], widths = [0]; let cur = {row: 0, col: 0}, i = 0;
-  for (const ch of graphemesOf(text)) {
-    if (i === pos) cur = {row: lines.length - 1, col: widths[widths.length - 1]};
-    i += ch.length;
-    if (ch === '\n') { lines.push(''); widths.push(0); continue; }
-    const w = width(ch);
-    if (widths[widths.length - 1] + w > max) { lines.push(''); widths.push(0); }
-    lines[lines.length - 1] += ch; widths[widths.length - 1] += w;
+// Memoized by (text, max) so cursor moves, 120ms spinner ticks, and streaming
+// deltas do not re-segment and re-wrap unchanged draft buffers.
+let _layoutWrapCache = null; // {text, max, lines, starts, ends}
+let _layoutLast = null;      // {text, pos, max, result}
+function computeLayoutWrap(text, max) {
+  const lines = [''], starts = [0], ends = [0];
+  let curW = 0, i = 0;
+  if (graphemeSegmenter && CLUSTER_RE.test(text)) {
+    for (const {segment: ch} of graphemeSegmenter.segment(text)) {
+      const len = ch.length;
+      if (ch === '\n') { ends[ends.length - 1] = i; i += len; lines.push(''); starts.push(i); ends.push(i); curW = 0; continue; }
+      const w = ch === '\t' ? tabWidth(0) : clusterWidth(ch);
+      if (curW + w > max) { ends[ends.length - 1] = i; lines.push(''); starts.push(i); ends.push(i); curW = 0; }
+      lines[lines.length - 1] += ch; curW += w; i += len;
+    }
+  } else {
+    let segStart = 0;
+    while (i < text.length) {
+      const u = text.charCodeAt(i);
+      if (u === 10) {
+        if (i > segStart) lines[lines.length - 1] += text.slice(segStart, i);
+        ends[ends.length - 1] = i;
+        i++;
+        lines.push(''); starts.push(i); ends.push(i); curW = 0; segStart = i;
+        continue;
+      }
+      let len = 1, w;
+      if (u >= 0x20 && u < 0x7f) { w = 1; }
+      else if (u === 9) { w = 8; }
+      else if (u >= 0xd800 && u <= 0xdbff && i + 1 < text.length) {
+        const lo = text.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) { len = 2; w = cpCode(((u - 0xd800) << 10) + (lo - 0xdc00) + 0x10000); }
+        else w = cpCode(u);
+      } else { w = cpCode(u, text[i]); }
+      if (curW + w > max) {
+        if (i > segStart) lines[lines.length - 1] += text.slice(segStart, i);
+        ends[ends.length - 1] = i;
+        lines.push(''); starts.push(i); ends.push(i); curW = 0; segStart = i;
+      }
+      curW += w; i += len;
+    }
+    if (i > segStart) lines[lines.length - 1] += text.slice(segStart, i);
   }
-  if (i <= pos) cur = {row: lines.length - 1, col: widths[widths.length - 1]};
-  return {lines, cur};
+  ends[ends.length - 1] = i;
+  return {text, max, lines, starts, ends};
+}
+function caretInLayout(cached, pos) {
+  const {lines, starts, ends, text} = cached;
+  const n = lines.length;
+  if (pos >= text.length) return {row: n - 1, col: width(lines[n - 1])};
+  if (pos <= 0) return {row: 0, col: 0};
+  // Binary search for the last line with starts[r] <= pos.
+  let lo = 0, hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= pos) lo = mid; else hi = mid - 1;
+  }
+  const off = pos - starts[lo];
+  const prefix = off >= ends[lo] - starts[lo] ? lines[lo] : lines[lo].slice(0, off);
+  return {row: lo, col: width(prefix)};
+}
+export function layout(text, pos, max) {
+  if (_layoutLast && _layoutLast.text === text && _layoutLast.pos === pos && _layoutLast.max === max) return _layoutLast.result;
+  if (!_layoutWrapCache || _layoutWrapCache.text !== text || _layoutWrapCache.max !== max) {
+    _layoutWrapCache = computeLayoutWrap(text, max);
+  }
+  const result = {lines: _layoutWrapCache.lines, cur: caretInLayout(_layoutWrapCache, pos)};
+  _layoutLast = {text, pos, max, result};
+  return result;
 }

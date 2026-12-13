@@ -37,6 +37,25 @@ function defaultSpawnServer(binFile) {
   return child;
 }
 
+// A slow starter can outlive its lease. Do not remove a replacement lock
+// when retiring stale state or releasing our own descriptor.
+function removeSpawnLock(file, observed) {
+  const unchanged = stat => stat.isFile() && stat.dev === observed.dev && stat.ino === observed.ino &&
+    stat.size === observed.size && stat.mtimeNs === observed.mtimeNs;
+  if (!unchanged(fs.lstatSync(file, {bigint: true}))) return false;
+  const aside = file + '.retire-' + require('node:crypto').randomUUID();
+  fs.renameSync(file, aside);
+  if (!unchanged(fs.lstatSync(aside, {bigint: true}))) {
+    // A successor arrived between the check and rename. Restore it without
+    // overwriting a newer lock created in the meantime.
+    fs.linkSync(aside, file);
+    fs.unlinkSync(aside);
+    return false;
+  }
+  fs.unlinkSync(aside);
+  return true;
+}
+
 // deps are injectable for tests: {readServer, probeServer, spawnServer,
 // sleep, now, timeoutMs, pollMs, binFile}.
 async function ensureServer(deps = {}) {
@@ -70,26 +89,39 @@ async function ensureServer(deps = {}) {
   };
 
   let lockFd = null;
+  const releaseLock = () => {
+    if (lockFd == null) return;
+    try { removeSpawnLock(lockFile, fs.fstatSync(lockFd, {bigint: true})); } catch {}
+    try { fs.closeSync(lockFd); } catch {}
+    lockFd = null;
+  };
   const tryLock = () => {
     if (!lockFile) return true;
     try {
-      lockFd = fs.openSync(lockFile, 'wx');
+      fs.mkdirSync(path.dirname(lockFile), {recursive: true});
+      try { lockFd = fs.openSync(lockFile, 'wx'); }
+      catch (e) {
+        if (e.code !== 'EEXIST') return false;
+        const stat = fs.lstatSync(lockFile, {bigint: true});
+        if (!stat.isFile()) return false;
+        const content = fs.readFileSync(lockFile, 'utf8');
+        let held;
+        try { held = JSON.parse(content); } catch {} // crash between open and write
+        const owner = Number.isSafeInteger(held?.pid) && held.pid > 0;
+        const dead = owner && !pidAlive(held.pid);
+        // A partial record may still be in progress. Use its file timestamp
+        // when the writer never finished recording the start time.
+        const at = owner && Number.isFinite(held.at) && held.at > 0 ? held.at : Number(stat.mtimeMs);
+        if (!dead && now() - at <= timeoutMs + 5000) return false;
+        if (!removeSpawnLock(lockFile, stat)) return false;
+        lockFd = fs.openSync(lockFile, 'wx'); // one retry; another winner owns the start
+      }
       fs.writeFileSync(lockFd, JSON.stringify({pid: process.pid, at: now()}));
       return true;
     } catch {
-      // Held: stale only when the holder is gone or the lock outlived a
-      // whole ensure budget. Otherwise another starter is on it.
-      try {
-        const held = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
-        const stale = !pidAlive(held.pid) || (now() - (held.at || 0)) > timeoutMs + 5000;
-        if (stale) { fs.unlinkSync(lockFile); return tryLock(); }
-      } catch {}
+      releaseLock(); // including a failed metadata write; never spawn unlocked
       return false;
     }
-  };
-  const releaseLock = () => {
-    if (lockFd != null) { try { fs.closeSync(lockFd); } catch {} lockFd = null; }
-    if (lockFile) { try { fs.unlinkSync(lockFile); } catch {} }
   };
 
   // serverfirst-debug B6: the deadline covers the WHOLE ensure, first
@@ -151,17 +183,21 @@ function olderServer(serverVersion, ownVersion) {
 
 // After an update the resident server (started at logon, or by the GUI) still runs
 // the previous build, and every conversation runs its code. When it is older than
-// this CLI and idle — no conversation working or waiting for an approval — stop it
-// so the caller can start the current build (ensureServer). A busy server is left
-// alone: stopping it would cut a running turn. Returns {restarted: true} once the
+// this CLI, only a server that explicitly supports an atomic idle check may
+// stop itself for the update. Never fall back to the unconditional manual stop,
+// even when an old build's sessions all say busy:false. Returns {restarted: true} once the
 // old server is gone, or {restarted: false, reason}.
 async function stopOlderServer({info, live, ownVersion, request, probe, sleep = ms => new Promise(r => setTimeout(r, ms)), timeoutMs = 10000, pollMs = 250} = {}) {
   if (!info || !live || !olderServer(live.version, ownVersion)) return {restarted: false, reason: 'not-older'};
-  const sessions = Array.isArray(live.sessions) ? live.sessions : [];
-  if (sessions.some(s => s && (s.busy || s.approval))) return {restarted: false, reason: 'busy'};
+  if (live.canStopForUpdate !== true || !Array.isArray(live.sessions) ||
+      live.sessions.some(s => s?.busy !== false || s?.approval !== false) ||
+      !Number.isSafeInteger(live.pid) || live.pid <= 0 || !Number.isSafeInteger(live.startedAt) || live.startedAt <= 0) {
+    return {restarted: false, reason: 'busy'};
+  }
   let res = null;
-  try { res = await request(info, 'POST', '/api/server/stop', {}); } catch { res = null; }
-  if (!res || res.status >= 400) return {restarted: false, reason: 'stop-failed'};
+  try { res = await request(info, 'POST', '/api/server/stop-if-idle', {pid: live.pid, startedAt: live.startedAt}); } catch { res = null; }
+  if (res?.status === 409) return {restarted: false, reason: 'busy'};
+  if (res?.status !== 200) return {restarted: false, reason: 'stop-failed'};
   for (let waited = 0; waited <= timeoutMs; waited += pollMs) {
     let alive = null;
     try { alive = await probe(info); } catch { alive = null; }

@@ -151,7 +151,7 @@ class PcAuth {
   // Without it the old text was a dead end — it sent the user to the token
   // page, but every retry hit this same check and nothing ever cleared it.
   pendingError() {
-    return new Error(t('前回のトークン発行結果を確認できません。手動で回復するには、保存ファイル {file} を削除してから、もう一度実行してください。発行済みかどうか分からない場合は、先に SDK トークンのページで発行状況を確認してください。自動で再発行はしません。',{file:this.deviceFile||'device.enc'}));
+    return Object.assign(new Error(t('前回のトークン発行結果を確認できません。手動で回復するには、保存ファイル {file} を削除してから、もう一度実行してください。発行済みかどうか分からない場合は、先に SDK トークンのページで発行状況を確認してください。自動で再発行はしません。',{file:this.deviceFile||'device.enc'})), {code: 'sdk-issue-unknown', storeName: this.deviceFile || null, url: 'https://gadgets.muse.ai/settings/sdk-tokens'});
   }
   async start(acceptTerms=false) {
     return this.action(async check=>{
@@ -331,7 +331,13 @@ class PcAuth {
   }
   async lookupVm(expectedHint) {
     if(!this.saved.device)throw new Error(t('PC 端末の認証が必要です。'));
-    const expected=expectedHint!==undefined?expectedHint:await this.expectedVm();if(!expected)throw new Error(t('先に Muse アプリへログインしてください。'));
+    // muser 2026-12-11: the expected VM comes from the muse.ai WEB login (/api/session). Its 401 is a
+    // lapsed web login, not a dead device pair: passed through with its status, start() read it as
+    // the pair's own 401 and deleted a healthy registration (the next login then asked for the
+    // email code again). It is a login lapse here, without the status.
+    let expected=expectedHint;
+    if(expected===undefined){try{expected=await this.expectedVm();}catch(e){if(e?.status===401||e?.status===403)throw Object.assign(new Error(t('先に Muse アプリへログインしてください。')),{loginExpired:true});throw e;}}
+    if(!expected)throw Object.assign(new Error(t('先に Muse アプリへログインしてください。')),{loginExpired:true});
     let result,expired=false,firstError=null;
     try{result=await this.request('device','/fetch_vms',undefined,this.saved.device.access_token,this.signal());}
     catch(e){

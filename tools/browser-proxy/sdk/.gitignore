@@ -1,0 +1,9 @@
+rust/target/
+rust/Cargo.lock
+csharp/**/bin/
+csharp/**/obj/
+c/build/
+cpp/build/
+python/**/__pycache__/
+*.egg-info/
+python/build/

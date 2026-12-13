@@ -154,7 +154,8 @@ test('registered progress command and common prompt explain the interim reportin
 function choose(ctrl, value) {
   const m = ctrl.get().menu, i = m.options.findIndex(o => o.value === value);
   if (i < 0) throw new Error('no row ' + value);
-  ctrl.set({menu: {...m, index: i}}); ctrl.key('', {return: true});
+  // /settings folds its genres (2026-12-12): the cursor is put on the option itself, off any heading.
+  ctrl.set({menu: {...m, index: i, groupCursor: null}}); ctrl.key('', {return: true});
 }
 
 test('/settings lists every setting with its value; switches flip, are saved, and take effect at once', async t => {
@@ -181,12 +182,14 @@ test('/settings lists every setting with its value; switches flip, are saved, an
   assert.equal(row('footerSlot').desc, 'オフ', 'the window slot is internal: off by default');
   assert.equal(row('footerDevice').desc, 'オン');
   assert.equal(row('footerUsage').desc, 'オン');
-  assert.equal(row('agents').desc, '同時 4 ／ タスク合計 無制限');
+  assert.equal(row('agents').desc, '同時 4 ／ 合計 無制限');
   assert.equal(row('bell').desc, 'オン');
   assert.equal(row('maxToolCallsPerTurn').desc, '250 回');
   assert.equal(row('maxNodeSlots').desc, '16 個', 'the device slot cap, 16 by default');
   assert.equal(row('maxNodeSlots').group, '上限と使用量');
-  assert.match(row('color').desc, /次回起動から/);
+  // 2026-12-12: the value column holds the value only; "from the next start" is in the help line.
+  assert.equal(row('color').desc, 'オン');
+  assert.match(row('color').help, /次に起動したときから効きます/);
 
   choose(ctrl, 'bell');
   assert.equal(settings.switchValue('bell'), false, 'in effect now');
@@ -245,7 +248,8 @@ test('/settings says when an environment variable decides a switch', async t => 
   const was = process.env.MUSER_NO_BELL; process.env.MUSER_NO_BELL = '1';
   t.after(() => { if (was === undefined) delete process.env.MUSER_NO_BELL; else process.env.MUSER_NO_BELL = was; settings.reloadSwitches(); });
   ctrl.slash('/settings');
-  assert.match(ctrl.get().menu.options.find(o => o.value === 'bell').desc, /オフ.*MUSER_NO_BELL/);
+  assert.match(ctrl.get().menu.options.find(o => o.value === 'bell').desc, /オフ.*（環境変数）/);
+  assert.match(ctrl.get().menu.options.find(o => o.value === 'bell').help, /MUSER_NO_BELL が優先されています/);
   assert.match(ctrl.get().menu.hint, /デモでは設定を保存しません/, 'the demo saves nothing');
 });
 
@@ -276,7 +280,7 @@ test('/settings flips the SAVED value of a switch an environment variable decide
   const was = process.env.MUSER_NO_BELL; process.env.MUSER_NO_BELL = '1';
   t.after(() => { if (was === undefined) delete process.env.MUSER_NO_BELL; else process.env.MUSER_NO_BELL = was; fs.rmSync(file, {force: true}); settings.reloadSwitches(); });
   settings.reloadSwitches();
-  const press = () => { ctrl.slash('/settings'); const m = ctrl.get().menu; ctrl.set({menu: {...m, index: m.options.findIndex(o => o.value === 'bell')}}); ctrl.key('', {return: true}); };
+  const press = () => { ctrl.slash('/settings'); const m = ctrl.get().menu; ctrl.set({menu: {...m, index: m.options.findIndex(o => o.value === 'bell'), groupCursor: null}}); ctrl.key('', {return: true}); };
   press();
   assert.equal(config.read().bell, false, 'saved on -> off');
   press();
@@ -284,7 +288,7 @@ test('/settings flips the SAVED value of a switch an environment variable decide
   assert.equal(settings.switchValue('bell'), false, 'the environment still decides');
   assert.ok(ctrl.get().entries.some(e => e.type === 'note' && /MUSER_NO_BELL が優先されるので/.test(e.lines.join(''))));
   ctrl.slash('/settings');
-  assert.match(ctrl.get().menu.options.find(o => o.value === 'bell').desc, /保存した値はオン/);
+  assert.match(ctrl.get().menu.options.find(o => o.value === 'bell').help, /保存した値はオン/);
 });
 
 test('/settings: saving the agent limits says when MUSER_MAX_AGENTS will win at the next start', async t => {
@@ -336,7 +340,7 @@ test('/settings: "check for updates" says when this install is a development che
   const was = process.env.MUSER_UPDATE_CHECK; delete process.env.MUSER_UPDATE_CHECK;
   t.after(() => { if (was !== undefined) process.env.MUSER_UPDATE_CHECK = was; });
   ctrl.slash('/settings');
-  const desc = ctrl.get().menu.options.find(o => o.value === 'updateCheck').desc;
+  const desc = ctrl.get().menu.options.find(o => o.value === 'updateCheck').help;
   assert.equal(/開発用のチェックアウト/.test(desc), update.devCheckout(), desc);
 });
 

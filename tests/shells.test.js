@@ -195,27 +195,37 @@ test('#141/#142: output() never loses text to the cap and an out-of-range since 
   assert.match(neg.output, /line 1 end/, 'a negative since reads from the start');
 });
 
-test('#143: an adopted shell keeps stdout/stderr chronology and does not re-deliver the seed to main', async () => {
-  const shells = new Shells();
-  const clip = (s, n) => s.length > n ? s.slice(0, n) : s;
-  const r = await runOnce('Write-Output A; [Console]::Error.WriteLine("B"); Start-Sleep -Seconds 2; Write-Output C', {cwd: process.cwd(), timeout: 800, maxOut: 60000, clip, adopt: (child, out) => shells.adopt('mix', {cwd: process.cwd()}, child, out)});
+test('#143: an adopted shell keeps stdout/stderr chronology and does not re-deliver the seed to main', async t => {
+  // The real timeout-to-background integration is covered above. Here drive
+  // both streams before the handoff, independent of Windows startup latency.
+  const child = fakeChild(), shells = new Shells();
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const spawn = t.mock.method(require('node:child_process'), 'spawn', () => child);
+  // shells.js captures spawn on load. Restore the normal module immediately
+  // so the fixture does not change how the other tests launch their children.
+  const file = require.resolve('../src/shells'), original = require.cache[file];
+  let pending;
+  try {
+    delete require.cache[file];
+    pending = require(file).runOnce('fixture', {timeout: 800, adopt: (ch, seed) => shells.adopt('mix', {}, ch, seed)});
+  } finally { require.cache[file] = original; }
+  assert.equal(spawn.mock.callCount(), 1);
+  child.stdout.write('A'); child.stderr.write('B'); child.stdout.write('C');
+  t.mock.timers.tick(800);
+  const r = await pending;
   assert.ok(r.backgrounded, 'moved to the background');
+  assert.equal(r.stdout, 'AC');
+  assert.equal(r.stderr, 'B');
   const s = shells.get(r.backgrounded);
-  assert.ok(s.out.indexOf('A') >= 0 && s.out.indexOf('A') < s.out.indexOf('B'), 'seed keeps arrival order (A before B): ' + JSON.stringify(s.out));
-  // t6 #9 (deep audit): this finished-wait had no timeout — the same
-  // unbounded hang #255 fixed elsewhere in this file. Bound it the same way.
-  const done = await new Promise((res, rej) => {
-    const timer = setTimeout(() => rej(new Error('timed out after 60 s waiting for adopted shell ' + s.id + ' to finish; output so far: ' + JSON.stringify(s.out).slice(0, 200))), 60000);
-    timer.unref?.();
-    shells.on('finished', x => { if (x.id === s.id) { clearTimeout(timer); res(x); } });
-  });
+  assert.equal(s.out, 'ABC', 'seed keeps arrival order, not stdout + stderr');
+  let done;
+  shells.once('finished', x => { done = x; });
+  child.stdout.write('D');
+  child.emit('close', 0);
+  assert.equal(done.id, s.id);
   assert.equal(done.status, 'completed');
-  const main = await shells.output(s.id, {});
-  assert.match(main.output, /C/);
-  assert.ok(!main.output.includes('A') && !main.output.includes('B'), 'main does not get the seed twice: ' + JSON.stringify(main.output));
-  const other = await shells.output(s.id, {caller: 'other'});
-  assert.match(other.output, /A/);
-  assert.match(other.output, /C/);
+  assert.equal((await shells.output(s.id, {})).output, 'D', 'main does not get the seed twice');
+  assert.equal((await shells.output(s.id, {caller: 'other'})).output, 'ABCD');
 });
 
 test('#144/#146: adopt() trims an oversized seed at once, without splitting a surrogate pair or an ANSI sequence', () => {

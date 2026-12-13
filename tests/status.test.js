@@ -26,6 +26,33 @@ test('status: activity precedence — approval over input over working over idle
   assert.equal(activityOf(null, null), 'idle');
 });
 
+test('status: an open text prompt means input for both windows and server conversations', () => {
+  const windowActivity = require('../src/window-status').activityOf;
+  const promptFor = {message: ''};
+  for (const busy of [false, true]) {
+    const state = {busy, promptFor};
+    assert.equal(windowActivity(state), 'input');
+    assert.equal(activityOf({busy}, state), 'input');
+    assert.equal(activityOf({busy, approval: true}, state), 'approval');
+    assert.equal(activityOf({busy}, {...state, approval: {}}), 'approval');
+    assert.equal(activityOf({busy}, {busy, promptFor: null}), busy ? 'working' : 'idle');
+  }
+});
+
+test('status: a text prompt changes only the activity in server list and detail rows', () => {
+  const {find, formatDetail} = require('../src/server/status');
+  const id = 'abcdef01-one';
+  const server = {pid: 4321, sessions: [{id, busy: false}]};
+  const [idle] = buildRows([server]);
+  const servers = [{...server, states: {[id]: {promptFor: {message: 'fixture-only'}}}}];
+  const hit = find({servers}, 'abcdef01');
+  assert.deepEqual(hit, {kind: 'server', item: {...idle, activity: 'input'}});
+  const [line] = formatDetail(hit, NOW);
+  assert.equal(line, formatStatus(servers, NOW)[1]);
+  assert.match(line, /入力待ち/);
+  assert.doesNotMatch(line, /fixture-only/);
+});
+
 test('status: account label — own label, then the server account list, then the bare id', () => {
   assert.equal(accountLabelOf({account: '2', accountLabel: '直接のラベル'}, ACCOUNTS), '直接のラベル');
   assert.equal(accountLabelOf({account: '2', accountLabel: null}, ACCOUNTS), 'サブ');
@@ -61,6 +88,79 @@ test('status: buildRows joins the session list with the per-conversation snapsho
   assert.deepEqual(buildRows(null), []);
 });
 
+test('status: the printed server PID selects exactly its conversations in server order', () => {
+  const {find} = require('../src/server/status');
+  const a = {id: 'abcdef01-one'}, b = {id: '12345678-two'};
+  const all = {servers: [{pid: 9012, sessions: [a]}, {kind: 'serve', pid: 5678, sessions: [b]}]};
+  assert.deepEqual(find(all, '9012'), find(all, 'abcdef01'));
+  assert.deepEqual(find(all, '5678'), find(all, '12345678'));
+  assert.equal(find(all, '567'), null, 'PID prefixes are not PIDs');
+  all.servers = [{pid: 1234, sessions: [a, b]}];
+  // b matches both the PID and an ID prefix; it is still only one row.
+  assert.deepEqual(find(all, '1234').ambiguous.map(h => h.item.id), [a.id, b.id]);
+  assert.equal(find(all, '12345678').item.id, b.id);
+});
+
+function statusCli(t, servers) {
+  const {spawnSync} = require('node:child_process');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'muser-status-pid-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const env = {...process.env, LOCALAPPDATA: home, HOME: home, USERPROFILE: home, MUSER_LANG: 'ja', MUSER_NO_UPDATE_CHECK: '1'};
+  // Inject the already-gathered result before loading bin. No live discovery.
+  const stub = "const all = JSON.parse(process.argv[1]); let reads = 0;"
+    + "require('./src/server/status').gatherAll = async () => { if (++reads > 1) throw Error('extra lookup'); return all; };"
+    + "process.argv[1] = require.resolve('./bin/muser.js'); require(process.argv[1]);";
+  return (...args) => spawnSync(process.execPath, ['-e', stub, JSON.stringify({servers}), 'status', ...args],
+    {cwd: path.join(__dirname, '..'), env, encoding: 'utf8', timeout: 30000});
+}
+
+test('status CLI: a shared PID suggests conversation IDs and keeps the JSON error shape', t => {
+  const server = {pid: 4321, sessions: [{id: 'aaaaaaaa-1'}, {id: 'bbbbbbbb-2'}]};
+  const run = statusCli(t, [server]);
+  const ambiguous = run('4321', '--json');
+  assert.equal(ambiguous.status, 1);
+  const result = JSON.parse(ambiguous.stdout);
+  assert.deepEqual(Object.keys(result), ['error']);
+  assert.match(result.error, /ID.*aaaaaaaa.*bbbbbbbb/);
+  assert.equal(ambiguous.stderr, '');
+  const plain = run('4321');
+  assert.equal(plain.status, 1);
+  assert.equal(plain.stdout, '');
+  assert.ok(plain.stderr.includes(result.error));
+  server.sessions.pop();
+  const one = run('4321', '--json');
+  assert.equal(one.status, 0, one.stderr);
+  assert.deepEqual(JSON.parse(one.stdout), JSON.parse(run('aaaaaaaa', '--json').stdout));
+});
+
+test('status CLI: ambiguous prefixes suggest the shortest usable conversation IDs, not a shared PID', t => {
+  const ids = ['abcd1234-afe2', 'abcd1234-bfe3', 'ab432100-cdef', 'def01324-cafe'];
+  const run = statusCli(t, [{pid: 4321, sessions: ids.map(id => ({id}))}]);
+  const r = run('AB', '--json');
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, '');
+  const {error} = JSON.parse(r.stdout);
+  const refs = [...error.matchAll(/server ([a-z0-9-]+)/g)].map(m => m[1]);
+  assert.deepEqual(refs, ['abcd1234-a', 'abcd1234-b', 'ab432100']);
+  assert.ok(run('AB').stderr.includes(error));
+  for (const [i, ref] of refs.entries()) {
+    const detail = run(ref, '--json');
+    assert.equal(detail.status, 0, detail.stderr);
+    assert.equal(JSON.parse(detail.stdout).item.id, ids[i]);
+  }
+});
+
+test('status CLI: shared full IDs identify the servers; missing IDs are not suggested as text', t => {
+  const id = 'abcd1234-1234';
+  const run = statusCli(t, [{pid: 4321, sessions: [{id}]}, {pid: 4322, sessions: [{id}]}]);
+  const message = JSON.parse(run('abcd', '--json').stdout).error;
+  assert.ok(message.includes(id) && message.includes('4321') && message.includes('4322'), message);
+  const missing = statusCli(t, [{pid: 4321, sessions: [{id: null}, {id}]}]);
+  const error = JSON.parse(missing('4321', '--json').stdout).error;
+  assert.doesNotMatch(error, /null|undefined/);
+  assert.match(error, /abcd1234/);
+});
+
 test('status: durationText picks the largest whole unit', () => {
   assert.equal(durationText(0), '0 秒');
   assert.equal(durationText(59000), '59 秒');
@@ -86,6 +186,16 @@ test('status: formatRow shows state, account, cwd and the timing that fits the s
   assert.match(focused, /Focus: 上限で停止/);
 });
 
+test('status: exec preview keeps its first-line limit without splitting a Unicode character', () => {
+  const {formatExec} = require('../src/server/status');
+  const preview = prompt => formatExec({pid: 111, prompt}, NOW)[1].match(/「(.*?)」/)[1];
+  const edge = '例'.repeat(59), fits = '例'.repeat(58) + '🦊';
+  assert.equal(preview(edge + '🦊続き'), edge);
+  assert.equal(preview(fits + '続き'), fits);
+  assert.equal(preview('x'.repeat(61)), 'x'.repeat(60));
+  assert.equal(preview('短い🦊\n次の行'), '短い🦊');
+});
+
 test('status: formatStatus groups rows under their server; nothing open is one clear line', () => {
   assert.deepEqual(formatStatus([], NOW), ['開いている窓はありません。']);
   assert.deepEqual(formatStatus([{kind: 'server', pid: 1, port: 2, sessions: []}], NOW), ['開いている窓はありません。'], 'a live server with no conversations is still no windows');
@@ -98,6 +208,22 @@ test('status: formatStatus groups rows under their server; nothing open is one c
   assert.match(lines[1], /^  aaaaaaaa  待機中  C:\\a/);
   assert.match(lines[2], /^単独 serve: pid 333 \/ port 4444 \/ version 1\.0 \/ 起動 /);
   assert.match(lines[3], /^  bbbbbbbb  承認待ち  C:\\b/);
+});
+
+test('status: both server start times follow the current UI language, not the OS locale', t => {
+  const {lang, setLang} = require('../src/i18n');
+  const previous = lang();
+  t.after(() => setLang(previous, {save: false}));
+  const start = new Date(2026, 11, 23, 16, 7, 8);
+  const servers = ['server', 'serve'].map((kind, i) => ({
+    kind, pid: 111 + i, startedAt: start.getTime(), sessions: [{id: 'abcdef0' + i}],
+  }));
+  for (const [language, locale] of [['en', 'en-US'], ['ja', 'ja-JP']]) {
+    setLang(language, {save: false});
+    const lines = formatStatus(servers, NOW);
+    const expected = start.toLocaleString(locale);
+    for (const header of [lines[0], lines[2]]) assert.ok(header.endsWith(expected), header);
+  }
 });
 
 test('status: gather dedupes the two discovery files, skips dead servers, tolerates a failed state fetch', async () => {

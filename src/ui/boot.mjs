@@ -86,11 +86,18 @@ export function bootSession({agent, museName, version, initial, connect, onReloa
       if (changed.length) ring.recordState(changed);
     });
   } catch {}
-  try { require('./watchdog.js').startWatchdog({version, sessionId: agent.session?.id || null}); } catch {}
+  let wd = null, winStatus = null;
+  try { wd = require('./watchdog.js').startWatchdog({version, sessionId: agent.session?.id || null}); } catch {}
   // What this window is doing, live, for `muser status` and other agents (src/window-status.js).
   // A client window's conversation is the server's, which `muser status` lists already; the
   // demo talks to no Muse.
-  if (!remoteCtrl && agent.client?.status !== 'demo') { try { const ws = new (require('../window-status.js').WindowStatus)({ctrl, agent}).start(); ws.eventSource = ring; } catch {} }
+  if (!remoteCtrl && agent.client?.status !== 'demo') { try { winStatus = new (require('../window-status.js').WindowStatus)({ctrl, agent}).start(); winStatus.eventSource = ring; } catch {} }
+  const origUnmount = hooks.unmount;
+  hooks.unmount = () => {
+    try { wd?.stop(); } catch {}
+    try { winStatus?.stop(); } catch {}
+    return origUnmount?.();
+  };
   // An exception nothing caught ends muser: leave a report (src/crash.js) and the way back into the
   // chat instead of only a stack trace.
   // Re-entry guard (audit wave 12): a second fall while the first one's exit

@@ -1,6 +1,16 @@
 'use strict';
 // Small encrypted files under %LOCALAPPDATA%\muser, protected with Windows DPAPI
 // (CurrentUser scope) through PowerShell, so no native module is needed.
+//
+// Opt-in login sharing (`muser server share-login`): a resident Server can run
+// as a second Windows account (a service account that starts at boot, so muser
+// works after a crash or power loss before anyone signs in). CurrentUser DPAPI
+// is per account, so that account could not read the logins. With sharing on,
+// files are written with LocalMachine DPAPI behind a short marker instead; any
+// account that can READ the file can then decrypt it, so the protection is the
+// folder's ACL (a user profile folder: the user, SYSTEM, Administrators and the
+// accounts the user granted). Reading picks the scope from the marker, so both
+// kinds of file always load. Off by default; nothing changes for other users.
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -25,14 +35,15 @@ if (process.env.NODE_TEST_CONTEXT) {
 // once, as a parallel hunt does) PowerShell alone can take longer than 15 s to start.
 // Such a failure is marked `slow`, retried once with a longer wait, and worded as a
 // wait-and-retry, not as "the file is broken, log in again" (found on a real run).
-function dpapi(op, input) {
-  try { return dpapiOnce(op, input, 15000); }
-  catch (e) { if (!e.slow) throw e; return dpapiOnce(op, input, 45000); }
+function dpapi(op, input, scope = 'CurrentUser') {
+  try { return dpapiOnce(op, input, 15000, scope); }
+  catch (e) { if (!e.slow) throw e; return dpapiOnce(op, input, 45000, scope); }
 }
-function dpapiOnce(op, input, timeout) {
+function dpapiOnce(op, input, timeout, scope = 'CurrentUser') {
+  if (scope !== 'CurrentUser' && scope !== 'LocalMachine') throw new Error('bad DPAPI scope');
   const script = `Add-Type -AssemblyName System.Security;$i=[Console]::In.ReadToEnd().Trim();` +
     `$b=[Convert]::FromBase64String($i);` +
-    `$o=[Security.Cryptography.ProtectedData]::${op}($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);` +
+    `$o=[Security.Cryptography.ProtectedData]::${op}($b,$null,[Security.Cryptography.DataProtectionScope]::${scope});` +
     `[Console]::Out.Write([Convert]::ToBase64String($o))`;
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
     {input: input.toString('base64'), encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout});
@@ -43,6 +54,29 @@ function dpapiOnce(op, input, timeout) {
 }
 
 function file(name) { return path.join(DIR, name); }
+
+// ---- login sharing (see the header) ----
+const SHARE_FILE = 'secret-sharing.json'; // plain JSON, holds no secret
+const MACHINE_MARK = Buffer.from('MUSERLM1\n', 'ascii');
+function sharingEnabled() {
+  try { const v = JSON.parse(fs.readFileSync(file(SHARE_FILE), 'utf8')); return !!v && v.scope === 'machine'; }
+  catch { return false; }
+}
+// {scope, blob}: which DPAPI scope a stored file needs, and the ciphertext itself.
+function unwrap(data) {
+  if (data.length > MACHINE_MARK.length && data.subarray(0, MACHINE_MARK.length).equals(MACHINE_MARK)) {
+    return {scope: 'LocalMachine', blob: data.subarray(MACHINE_MARK.length)};
+  }
+  return {scope: 'CurrentUser', blob: data};
+}
+function protectForDisk(plain, machine = sharingEnabled()) {
+  const enc = dpapi('Protect', plain, machine ? 'LocalMachine' : 'CurrentUser');
+  return machine ? Buffer.concat([MACHINE_MARK, enc]) : enc;
+}
+function unprotectFromDisk(data) {
+  const {scope, blob} = unwrap(data);
+  return dpapi('Unprotect', blob, scope);
+}
 
 // Every DPAPI call starts PowerShell (~0.4 s, blocking), and startup used to decrypt the same
 // files several times. Decrypted JSON is kept for this process, keyed by the file's mtime and
@@ -119,10 +153,13 @@ function preload(names) {
   }
   if (!todo.length) return;
   const script = 'Add-Type -AssemblyName System.Security;' +
-    'foreach($l in [Console]::In.ReadToEnd().Split([char]10)){$l=$l.Trim();if(!$l){[Console]::Out.WriteLine(\'!\');continue};' +
-    'try{$o=[Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($l),$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);if($o.Length -eq 0){[Console]::Out.WriteLine(\'!\')}else{[Console]::Out.WriteLine([Convert]::ToBase64String($o))}}catch{[Console]::Out.WriteLine(\'!\')}}';
+    'foreach($l in [Console]::In.ReadToEnd().Split([char]10)){$l=$l.Trim();if($l.Length -lt 3){[Console]::Out.WriteLine(\'!\');continue};' +
+    '$sc=if($l.StartsWith(\'M:\')){[Security.Cryptography.DataProtectionScope]::LocalMachine}else{[Security.Cryptography.DataProtectionScope]::CurrentUser};$l=$l.Substring(2);' +
+    'try{$o=[Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($l),$null,$sc);if($o.Length -eq 0){[Console]::Out.WriteLine(\'!\')}else{[Console]::Out.WriteLine([Convert]::ToBase64String($o))}}catch{[Console]::Out.WriteLine(\'!\')}}';
+  // Each line carries its file's DPAPI scope (U: CurrentUser, M: LocalMachine for shared logins).
+  const lines = todo.map(t => { const {scope, blob} = unwrap(t.data); return blob.length ? (scope === 'LocalMachine' ? 'M:' : 'U:') + blob.toString('base64') : ''; });
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
-    {input: todo.map(t => t.data.toString('base64')).join('\n'), encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 15000});
+    {input: lines.join('\n'), encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 15000});
   if (r.error || r.status !== 0) return; // load() decrypts one by one and reports the real error
   const decoded = decodePreload(todo, parsePreloadOutput(r.stdout, todo.length));
   for (const t of todo) { const json = decoded.get(t.name); if (json !== undefined) cache.set(t.name, {...t.st, json}); }
@@ -136,7 +173,7 @@ function save(name, value) {
   // A temp name per process: two muser windows saving the same file collided on one '.tmp' and
   // the second rename failed (ENOENT) inside the gateway's credentials event.
   const temp = target + '.tmp-' + process.pid + '-' + Date.now();
-  const enc = dpapi('Protect', Buffer.from(json, 'utf8'));
+  const enc = protectForDisk(Buffer.from(json, 'utf8'));
   fs.writeFileSync(temp, enc);
   // Windows refuses the rename (EPERM / EBUSY / EACCES) while another window or a scanner has the
   // target open for a moment; the failed save then left its temp file behind for good (four of
@@ -192,7 +229,7 @@ function load(name) {
   try { data = fs.readFileSync(target); }
   catch (e) { if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return null; throw e; }
   try {
-    const json = dpapi('Unprotect', data).toString('utf8'), value = JSON.parse(json);
+    const json = unprotectFromDisk(data).toString('utf8'), value = JSON.parse(json);
     // Cache only when the file still holds exactly the bytes that were
     // decrypted: the stamp used to be taken between reading the file and the
     // (slow, ~0.4 s) DPAPI call, so another muser writing the file in between
@@ -218,7 +255,7 @@ function load(name) {
     const decoded = tryDecodeBase64Text(data);
     if (decoded) {
       try {
-        const json = dpapi('Unprotect', decoded).toString('utf8'), value = JSON.parse(json);
+        const json = unprotectFromDisk(decoded).toString('utf8'), value = JSON.parse(json);
         if (healBase64TextFile(target, decoded)) {
           const afterHeal = stampOf(target);
           if (afterHeal) {
@@ -241,11 +278,67 @@ function load(name) {
     // by hand and retry.
     const base = path.basename(name);
     const recreate = base === 'device.enc' || base === 'contact.enc' ? '`muser pc-login`' : base === 'web.enc' || base === 'session.enc' ? '`muser login`' : null;
-    if (recreate) throw new Error(t('暗号化ファイル {file} を読み込めませんでした。ファイルが壊れているか、別の Windows ユーザーで作成されたか、保存形式が想定と違うだけの可能性があります。このままでは同じエラーで止まるため、まずこのファイル {file} を手で削除してから、{command} を実行して作り直してください。（詳細: {detail}）', {file: target, command: recreate, detail: e.message}));
-    throw new Error(t('暗号化ファイル {file} を読み込めませんでした。ファイルが壊れているか、別の Windows ユーザーで作成されたか、保存形式が想定と違うだけの可能性があります。このままでは同じエラーで止まるため、まずこのファイル {file} を手で削除してから、もう一度実行してください。（詳細: {detail}）', {file: target, detail: e.message}));
+    if (recreate) throw Object.assign(new Error(t('暗号化ファイル {file} を読み込めませんでした。ファイルが壊れているか、別の Windows ユーザーで作成されたか、保存形式が想定と違うだけの可能性があります。このままでは同じエラーで止まるため、まずこのファイル {file} を手で削除してから、{command} を実行して作り直してください。（詳細: {detail}）', {file: target, command: recreate, detail: e.message})), {code: 'store-unreadable', storeName: name});
+    throw Object.assign(new Error(t('暗号化ファイル {file} を読み込めませんでした。ファイルが壊れているか、別の Windows ユーザーで作成されたか、保存形式が想定と違うだけの可能性があります。このままでは同じエラーで止まるため、まずこのファイル {file} を手で削除してから、もう一度実行してください。（詳細: {detail}）', {file: target, detail: e.message})), {code: 'store-unreadable', storeName: name});
   }
 }
 
 function remove(name) { cache.delete(name); try { fs.unlinkSync(file(name)); } catch {} }
 
-module.exports = {DIR, file, save, load, remove, preload, renameRetry, parsePreloadOutput, decodePreload, tryDecodeBase64Text};
+// A stored file that cannot be read (code 'store-unreadable') set aside, never deleted: renamed
+// beside itself to <name>.unreadable-<time>, so what recreates it (the login, this PC's
+// registration) starts clean and the old bytes stay for whoever wants them back. Only names
+// inside DIR. Returns the new name's path.
+function quarantine(name) {
+  const rel = String(name || '').replace(/\\/g, '/');
+  if (!rel || rel.startsWith('/') || /^[a-z]:/i.test(rel) || rel.split('/').includes('..') || !rel.endsWith('.enc')) throw new Error(t('退避できないファイル名です: {file}', {file: String(name)}));
+  const from = file(rel), to = from + '.unreadable-' + new Date().toISOString().replace(/[:.]/g, '-');
+  cache.delete(rel);
+  fs.renameSync(from, to);
+  return to;
+}
+
+// Every stored secret file under DIR (temp files of unfinished saves excluded).
+function encFiles(dir = DIR, prefix = '') {
+  let entries = [];
+  try { entries = fs.readdirSync(dir, {withFileTypes: true}); } catch { return []; }
+  const out = [];
+  for (const e of entries) {
+    const rel = prefix ? prefix + '/' + e.name : e.name;
+    if (e.isDirectory()) out.push(...encFiles(path.join(dir, e.name), rel));
+    else if (e.isFile() && e.name.endsWith('.enc')) out.push(rel);
+  }
+  return out;
+}
+
+// Turn login sharing on or off and rewrite every stored file in the new form, so
+// the setting and the files agree. A file that cannot be read is left as it is
+// and reported (it would fail the same way before the switch).
+function setSharing(on) {
+  const want = on ? 'LocalMachine' : 'CurrentUser';
+  if (on) {
+    fs.mkdirSync(DIR, {recursive: true});
+    fs.writeFileSync(file(SHARE_FILE), JSON.stringify({scope: 'machine', since: new Date().toISOString()}) + '\n');
+  } else {
+    try { fs.unlinkSync(file(SHARE_FILE)); } catch {}
+  }
+  const result = {on: !!on, changed: [], unchanged: [], failed: []};
+  for (const name of encFiles()) {
+    const target = file(name);
+    try {
+      const data = fs.readFileSync(target);
+      if (unwrap(data).scope === want) { result.unchanged.push(name); continue; }
+      const plain = unprotectFromDisk(data);
+      const temp = target + '.tmp-' + process.pid + '-' + Date.now();
+      fs.writeFileSync(temp, protectForDisk(plain, !!on));
+      try { renameRetry(temp, target); } catch (e) { try { fs.unlinkSync(temp); } catch {} throw e; }
+      cache.delete(name);
+      result.changed.push(name);
+    } catch (e) {
+      result.failed.push({name, error: String(e && e.message || e).slice(0, 200)});
+    }
+  }
+  return result;
+}
+
+module.exports = {DIR, file, save, load, remove, quarantine, preload, renameRetry, parsePreloadOutput, decodePreload, tryDecodeBase64Text, sharingEnabled, setSharing, unwrap};

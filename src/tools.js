@@ -248,7 +248,7 @@ function hardlinkVerdict(file) {
   if (!st.isFile() || st.nlink <= 1) return 'single';
   const key = st.ino ? [st.dev, st.ino, st.nlink, st.size, st.mtimeMs].join(':') : [path.resolve(file), st.nlink, st.size, st.mtimeMs].join(':');
   const hit = hardlinkCache.get(key);
-  if (hit) return hit;
+  if (hit) { hardlinkCache.delete(key); hardlinkCache.set(key, hit); return hit; }
   const names = listHardlinkNames(file);
   let verdict;
   if (!names) verdict = 'unknown';
@@ -257,7 +257,7 @@ function hardlinkVerdict(file) {
     const self = norm(path.resolve(file));
     verdict = names.map(n => path.resolve(n)).filter(n => norm(n) !== self).some(o => isSensitivePath(o) || isSensitivePath(realOf(o))) ? 'sensitive' : 'ok';
   }
-  if (hardlinkCache.size >= HARDLINK_CACHE_MAX) hardlinkCache.clear();
+  if (hardlinkCache.size >= HARDLINK_CACHE_MAX) hardlinkCache.delete(hardlinkCache.keys().next().value);
   hardlinkCache.set(key, verdict);
   return verdict;
 }
@@ -622,8 +622,27 @@ function rg(args, cwd, {timeoutMs = RG_TIMEOUT_MS} = {}) {
       out += d;
     });
     child.stderr.on('data', d => { if (err.length < 4000) err += d; });
-    child.on('close', code => code > 1 ? finish(new Error((err || 'rg failed').slice(0, 500))) : finish(null, {text: out, truncated: false}));
+    // Exit 2 with only per-path errors (a folder it may not open: os error 5, a vanished file) is
+    // a search that ran: its matches stand and the unreadable paths are counted, not a failure.
+    // 2026-12-11: one access-denied folder under the home folder failed every code.glob there.
+    child.on('close', code => {
+      if (code > 1) { const skipped = rgPathErrors(err); if (skipped === null) return finish(new Error((err || 'rg failed').slice(0, 500))); return finish(null, {text: out, truncated: false, skipped}); }
+      finish(null, {text: out, truncated: false});
+    });
   });
+}
+// The unreadable paths of an rg run that exited 2 because of them alone, or null when stderr holds
+// anything else (a bad regex, a bad flag): every line is 'rg: <path>: <message> (os error N)'.
+function skippedNote(res) {
+  if (!res?.skipped?.length) return {};
+  return {unreadable_skipped: res.skipped.length, unreadable_examples: res.skipped.slice(0, 3), note: 'Some folders could not be opened (access denied) and were skipped; the results cover everything else.'};
+}
+function rgPathErrors(err) {
+  const lines = String(err || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return null;
+  const paths = [];
+  for (const l of lines) { const m = /^rg: (.+?): .*\(os error \d+\)$/.exec(l); if (!m) return null; paths.push(m[1]); }
+  return paths;
 }
 // Folders a search does not walk unless it is aimed inside them: OneDrive (see rg above) and,
 // when searching from the home folder itself, AppData.
@@ -938,7 +957,7 @@ const TOOLS = {
       // When rg was killed at the output cap, n counts only the part that
       // arrived: it is a lower bound, not the total, and the payload says so
       // (truncated + matches_at_least) instead of presenting it as exact.
-      return {payload: {matches: n, ...(res.truncated ? {truncated: true, matches_at_least: n} : {}), output: clip(out) || '(no matches)'}, view: {count: n}};
+      return {payload: {matches: n, ...(res.truncated ? {truncated: true, matches_at_least: n} : {}), ...skippedNote(res), output: clip(out) || '(no matches)'}, view: {count: n}};
     },
   },
   'code.glob': {
@@ -975,9 +994,20 @@ const TOOLS = {
       // expensive checks (realpath, hardlink listing) run only for the candidates
       // actually returned, newest first, backfilling past any they drop.
       const listed = raw.filter(f => !isSensitivePath(f) && !isSensitivePath(path.join(root, f)));
-      const stated = listed
-        .map(f => { let t = 0; try { t = fs.statSync(path.join(root, f)).mtimeMs; } catch {} return [f, t]; })
-        .sort((a, b) => b[1] - a[1]);
+      // Stat in async batches so large trees (10k+ matches) do not freeze the
+      // event loop while keeping exact mtime ordering across all matches.
+      const stated = new Array(listed.length);
+      const STAT_BATCH = 64;
+      for (let i = 0; i < listed.length; i += STAT_BATCH) {
+        const end = Math.min(i + STAT_BATCH, listed.length);
+        const batch = [];
+        for (let j = i; j < end; j++) {
+          const f = listed[j];
+          batch.push(fs.promises.stat(path.join(root, f)).then(st => { stated[j] = [f, st.mtimeMs]; }, () => { stated[j] = [f, 0]; }));
+        }
+        await Promise.all(batch);
+      }
+      stated.sort((a, b) => b[1] - a[1]);
       const files = []; let dropped = 0;
       for (const [f] of stated) {
         if (files.length >= 500) break;
@@ -989,7 +1019,7 @@ const TOOLS = {
       }
       const count = listed.length - dropped;
       const truncated = rgRes.truncated || count > files.length;
-      return {payload: {count, files, ...(truncated ? {truncated: true} : {}), ...(rgRes.truncated ? {count_at_least: count} : {})}, view: {count}};
+      return {payload: {count, files, ...(truncated ? {truncated: true} : {}), ...(rgRes.truncated ? {count_at_least: count} : {}), ...skippedNote(rgRes)}, view: {count}};
     },
   },
   'system.run': {
@@ -1023,7 +1053,7 @@ const TOOLS = {
       // PowerShell shell from then on.
       const r = await runOnce(p.command, {shell: p.shell, cwd, timeout, signal, onOutput, maxOut: MAX_OUT, clip, adopt: (!sleepLed && ctx.shells) ? (child, out) => ctx.shells.adopt(p.command, {cwd, shell: p.shell}, child, out) : undefined});
       if (r.backgrounded) return {payload: {shell_id: r.backgrounded, backgrounded: true, shell: p.shell || 'powershell', stdout: clip(r.stdout), stderr: clip(r.stderr, MAX_OUT / 3), hint: 'The command reached its timeout and was moved to the background as ' + r.backgrounded + ' instead of being stopped. You will be notified when it completes; shell.output reads it, shell.kill stops it.'}, view: {background: r.backgrounded, tail: frames(r.stdout + r.stderr).trimEnd().split('\n').slice(-4)}};
-      return {payload: {exit_code: r.code, stdout: clip(r.stdout), stderr: clip(r.stderr, MAX_OUT / 3), ...(r.killed ? {killed: r.killed} : {})}, view: {exit: r.code, killed: r.killed, tail: frames(r.stdout + r.stderr).trimEnd().split('\n').slice(-4)}};
+      return {payload: {exit_code: r.code, stdout: clip(r.stdout), stderr: clip(r.stderr, MAX_OUT / 3), ...(r.killed ? {killed: r.killed} : {}), ...(r.leftover ? {leftover: true} : {})}, view: {exit: r.code, killed: r.killed, tail: frames(r.stdout + r.stderr).trimEnd().split('\n').slice(-4)}};
     },
   },
   'shell.output': {
@@ -1082,13 +1112,19 @@ const TOOLS = {
       // fall back to 'pending', as before.)
       const status = s => { const k = String(s || '').toLowerCase().replace(/[\s-]+/g, '_'); return ['completed', 'complete', 'done', 'finished'].includes(k) ? 'completed' : ['in_progress', 'inprogress', 'active', 'doing', 'started', 'working'].includes(k) ? 'in_progress' : k === 'blocked' ? 'blocked' : 'pending'; };
       const valid = todos.filter(x => x && typeof x === 'object');
-      ctx.todos = valid.slice(0, 50).map(t => ({content: String(t.content || '').slice(0, 300), status: status(t.status)}));
+      // Muse sometimes names the item's text other than `content` (`text` was reported
+      // 2026-11-13; session 6fb7bab9's transcript has every item stored blank): reading only
+      // `content` showed the whole list empty. The common alternative names are read in order.
+      const label = t => [t.content, t.text, t.title, t.task, t.description, t.name, t.step].find(v => typeof v === 'string' && v.trim()) || '';
+      ctx.todos = valid.slice(0, 50).map(t => ({content: label(t).slice(0, 300), status: status(t.status)}));
       // The 50-item cut used to be silent; say so, the way code.glob does.
       return {payload: {ok: true, count: ctx.todos.length, ...(valid.length > ctx.todos.length ? {truncated: true} : {})}, view: {todos: ctx.todos}};
     },
   },
 };
 
+// web.search / web.fetch (src/web-tools.js): offered to local models only (Agent.commands).
+Object.assign(TOOLS, require('./web-tools').TOOL_DEFS);
 function commandsV2() { return Object.fromEntries(Object.entries(TOOLS).map(([k, t]) => [k, t.def])); }
 
-module.exports = {TOOLS, commandsV2, lineDiff, parsePatch, applyHunks, inside, isSensitivePath, realOf, heavyGlobs, copyReads, recordRead, utf16Of, dropSensitiveLines, hardlinkVerdict, setHardlinkLister, clearHardlinkCache, cutLine, stats, DIFF_FALLBACK_MAX, RG_MAX_OUT};
+module.exports = {rgPathErrors, TOOLS, commandsV2, lineDiff, parsePatch, applyHunks, inside, isSensitivePath, realOf, heavyGlobs, copyReads, recordRead, utf16Of, dropSensitiveLines, hardlinkVerdict, setHardlinkLister, clearHardlinkCache, cutLine, stats, DIFF_FALLBACK_MAX, RG_MAX_OUT};

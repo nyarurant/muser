@@ -14,7 +14,8 @@ process.env.USERPROFILE = process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(
 // t7 #4 (deep audit): these two temp roots were never cleaned up.
 test.after(() => { fs.rmSync(process.env.LOCALAPPDATA, {recursive: true, force: true}); fs.rmSync(process.env.USERPROFILE, {recursive: true, force: true}); });
 
-const {parse, strip, formatTokens, usageFromTranscript} = require('../src/turn-usage');
+const {parse, strip, formatTokens, formatCost, formatUsage, usageFromTranscript} = require('../src/turn-usage');
+const i18n = require('../src/i18n');
 
 // Wave 7 spec update (this file, wherever a formatted usage string is
 // asserted): formatUsage's in/out words follow the UI language now — in
@@ -58,6 +59,38 @@ test('usageText: a stored record is formatted again from its numbers', () => {
   assert.equal(usageText({inputTokens: 6274947, outputTokens: 48479, formatted: '6274.9k in / 48.5k out'}), '6.3M 入 / 48.5k 出', 'an old record reads in today\'s units (and language: the stored English text is re-formatted, not kept)');
   assert.equal(usageText({formatted: '1k in / 2 out'}), '1k in / 2 out', 'no numbers: the stored text');
   assert.equal(usageText(null), '');
+});
+
+test('formatUsage: cache and cost show only when reported; partial says 以上, estimated says 約; a Muse usage is unchanged', () => {
+  const base = {inputTokens: 412300, outputTokens: 2100};
+  assert.equal(formatUsage(base), '412.3k 入 / 2.1k 出');
+  assert.equal(formatUsage({...base, cost: 'unavailable'}), '412.3k 入 / 2.1k 出', 'the string cost of a Muse [usage] line never shows');
+  assert.equal(formatUsage({...base, cachedTokens: 398900, cost: 0.006}), '412.3k 入（キャッシュ 398.9k）/ 2.1k 出 · $0.006');
+  assert.equal(formatUsage({...base, cachedTokens: 0, cost: 0}), '412.3k 入（キャッシュ 0）/ 2.1k 出 · $0', 'reported zeros show');
+  assert.equal(formatUsage({...base, cachedTokens: 398900, cachedPartial: true, partial: true}), '412.3k 入（キャッシュ 398.9k 以上）/ 2.1k 出');
+  assert.equal(formatUsage({...base, cachedTokens: 398900, cacheCreatedTokens: 13400, cost: 0.006}), '412.3k 入（キャッシュ 398.9k・作成 13.4k）/ 2.1k 出 · $0.006');
+  assert.equal(formatUsage({...base, cacheCreatedTokens: 412300}), '412.3k 入（キャッシュ作成 412.3k）/ 2.1k 出', 'created alone still shows');
+  assert.equal(formatUsage({...base, cachedTokens: 398900, cacheCreatedTokens: 13400, cacheCreatedPartial: true, partial: true}), '412.3k 入（キャッシュ 398.9k・作成 13.4k 以上）/ 2.1k 出');
+  assert.equal(formatUsage({...base, cost: 0.42, costEstimated: true}), '412.3k 入 / 2.1k 出 · 約$0.42');
+  assert.equal(formatUsage({...base, cost: 0.42, costPartial: true, partial: true}), '412.3k 入 / 2.1k 出 · $0.42以上');
+  assert.equal(formatUsage({...base, cost: 3.1, costEstimated: true, costPartial: true, partial: true}), '412.3k 入 / 2.1k 出 · 約$3.10以上');
+  i18n.setLang('en', {save: false});
+  try {
+    assert.equal(formatUsage({...base, cachedTokens: 398900, cost: 0.006}), '412.3k in (398.9k cached) / 2.1k out · $0.006');
+    assert.equal(formatUsage({...base, cachedTokens: 398900, cachedPartial: true, partial: true, cost: 0.42, costEstimated: true}), '412.3k in (398.9k+ cached) / 2.1k out · ~$0.42');
+    assert.equal(formatUsage({...base, cachedTokens: 398900, cacheCreatedTokens: 13400, cost: 0.006}), '412.3k in (398.9k cached · 13.4k created) / 2.1k out · $0.006');
+    assert.equal(formatUsage({...base, cacheCreatedTokens: 412300, cacheCreatedPartial: true, partial: true}), '412.3k in (412.3k+ cache created) / 2.1k out');
+    assert.equal(formatUsage(base), '412.3k in / 2.1k out');
+  } finally { i18n.setLang('ja', {save: false}); }
+});
+
+test('formatCost: $0, three decimals under a cent, two above, and never $0.000 for a real price', () => {
+  assert.equal(formatCost(0), '$0');
+  assert.equal(formatCost(0.006), '$0.006');
+  assert.equal(formatCost(0.000198), '$0.0002');
+  assert.equal(formatCost(0.42), '$0.42');
+  assert.equal(formatCost(3.1), '$3.10');
+  assert.equal(formatCost(12.345), '$12.35');
 });
 
 test('parse: fallbacks skip 0 and unavailable, estimates win over plain keys', () => {
@@ -365,6 +398,29 @@ test('the Focus wrapper adds the pool to the one turn-end it emits', async t => 
   assert.equal(end.usage.inputTokens, 150, 'main 100 + this turn\'s sub 50 (the stale 999 refused)');
   assert.equal(end.usage.outputTokens, 15);
   assert.equal(reply.usage.inputTokens, 150, 'the returned reply carries the same total');
+});
+
+test('merging totals: cache reported by only one side is partial, cost reported by both adds exactly', async t => {
+  const {Agent} = require('../src/agent');
+  const sessions = require('../src/sessions');
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'muser-turn-usage-merge-cache-'));
+  t.after(() => fs.rmSync(cwd, {recursive: true, force: true}));
+  const client = new EventEmitter();
+  Object.assign(client, {status: 'connected', disconnect() {}, closeAgentSubscription() {}});
+  const agent = new Agent({client, auth: {}, cwd, session: sessions.create(cwd)});
+  t.after(() => agent.close());
+  agent.sendFocused = async () => {
+    agent.poolUsage({userTurn: agent.userTurnSeq}, {inputTokens: 50, outputTokens: 5, cachedTokens: 40, cost: 0.002});
+    return {text: 'done', usage: {inputTokens: 100, outputTokens: 10, cost: 0.001, rounds: 1}};
+  };
+  const endP = new Promise(r => agent.once('turn-end', r));
+  await agent.send('task');
+  const end = await endP;
+  assert.equal(end.usage.cachedTokens, 40);
+  assert.equal(end.usage.cachedPartial, true, 'the main reply reported no cached count');
+  assert.equal(end.usage.costPartial, undefined);
+  assert.ok(Math.abs(end.usage.cost - 0.003) < 1e-12);
+  assert.equal(end.usage.formatted, '150 入（キャッシュ 40 以上）/ 15 出 · $0.003');
 });
 
 // The "/usage on" chat command is what makes Muse attach the counts at

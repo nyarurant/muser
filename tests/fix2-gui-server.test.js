@@ -251,7 +251,7 @@ test('fix2 c4#8: /api/changes tells a real git failure apart from not-a-repo', a
   agent.cwd = plain;
   const notRepo = await call(server, 'GET', '/api/changes', {headers: AUTH});
   assert.equal(notRepo.status, 200);
-  assert.deepEqual(await notRepo.json(), {repo: false}, 'a plain folder is still not-a-repo');
+  assert.deepEqual(await notRepo.json(), {repo: false, session: []}, 'a plain folder is still not-a-repo (v7: the session list rides along)');
   agent.cwd = path.join(plain, 'no-such-dir');
   const gone = await call(server, 'GET', '/api/changes', {headers: AUTH});
   assert.equal(gone.status, 502, 'a vanished cwd is a failure, not not-a-repo');

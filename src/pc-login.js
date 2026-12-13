@@ -19,12 +19,24 @@ function createAuth(web, {file = 'device.enc', store: storeImpl} = {}) {
   // error can name the exact file the manual recovery deletes (wave 9).
   let deviceFile = file;
   try { if (typeof s.file === 'function') deviceFile = s.file(file) || file; } catch {}
+  // The expected VM is one muse.ai request (~0.7 s). A switch asks it twice within a second or
+  // two (the check before the switch, then the device link): the answer is shared for a few
+  // seconds. A failed read is not kept.
+  let expectedRead = null;
+  const expectedVm = () => {
+    if (expectedRead && Date.now() - expectedRead.at < 5000) return expectedRead.promise;
+    const entry = {at: Date.now(), promise: null};
+    entry.promise = (async () => (await web.fetchJson('/api/session'))?.vm_id)();
+    entry.promise.catch(() => { if (expectedRead === entry) expectedRead = null; });
+    expectedRead = entry;
+    return entry.promise;
+  };
   return new PcAuth({
     load: () => s.load(file),
     save: value => s.save(file, value),
     deviceFile,
     request: web.nativeRequest, listSdk: signal => web.sdkRequest('GET', signal), issueSdk: signal => web.sdkRequest('POST', signal),
-    expectedVm: async () => (await web.fetchJson('/api/session'))?.vm_id,
+    expectedVm,
   });
 }
 
@@ -163,7 +175,7 @@ async function pcLogin(web, ui, opts = {}) {
   try {
     let s = auth.snapshot();
     if (s.phase === 'authenticated') {
-      try { await ui.busy(t('確認しています'), () => auth.vm()); ui.info(t('この PC は登録済みです。')); return auth; }
+      try { await ui.busy(t('確認しています'), () => auth.vm()); ui.info(t('この PC は登録済みです。')); auth.alreadyRegistered = true; return auth; }
       // A pair for another account / a dead pair is not "registered" (audit #193):
       // fall through and let auth.start() drop it and run a fresh login, instead
       // of failing every run until the user deletes the file by hand.
@@ -190,12 +202,12 @@ async function pcLogin(web, ui, opts = {}) {
         // signed in to one Muse account, and a second muser account used to take its token too.
         let shared;
         try { shared = require('./desktop-import').desktopSdkToken(); } catch {}
-        if (!shared) throw new Error(t('この muse.ai アカウントの SDK トークンが上限（{max} 個）に達しています。使っていないトークンを muse.ai 側で削除してから、もう一度 `muser pc-login` を実行してください。', {max: list.maxActiveTokens}));
+        if (!shared) throw tokenLimitError(list.maxActiveTokens);
         // Ownership is proven by the token id alone. An older desktop save has none,
         // and adopting its token unverified saved the DESKTOP app's Muse account
         // token into a different muser account (audit #189): unverifiable is refused.
-        if (!shared.sdkTokenId) throw new Error(t('デスクトップ版に保存された SDK トークンに ID がなく、このアカウントのものか確認できません。Muse Desktop Community でサインインし直してから、もう一度 `muser pc-login` を実行してください。'));
-        if (!list.tokens.some(x => x?.id === shared.sdkTokenId)) throw new Error(t('この muse.ai アカウントの SDK トークンが上限（{max} 個）に達しています。使っていないトークンを muse.ai 側で削除してから、もう一度 `muser pc-login` を実行してください。', {max: list.maxActiveTokens}));
+        if (!shared.sdkTokenId) throw Object.assign(new Error(t('デスクトップ版に保存された SDK トークンに ID がなく、このアカウントのものか確認できません。Muse Desktop Community でサインインし直してから、もう一度 `muser pc-login` を実行してください。')), {code: 'desktop-token-unverified'});
+        if (!list.tokens.some(x => x?.id === shared.sdkTokenId)) throw tokenLimitError(list.maxActiveTokens);
         ui.info(t('SDK トークンは Muse Desktop Community のものを共有します（この CLI は別の端末として登録）。'));
         auth.persist(shared);
       } else {
@@ -247,20 +259,31 @@ async function pcLogin(web, ui, opts = {}) {
       contactCorruptNotified.add(contactFile);
       ui.info(t('保存されていた連絡先が壊れていたため、退避しました。連絡先はあらためて入力してください。'));
     }
-    const initialContact = saved.contact;
+    let initialContact = saved.contact, candidates = [];
+    // Nothing remembered: read the account's contact points from Meta's Accounts Center in its
+    // Edge profile, headless (login.js metaContact). opts.profile is that profile; without it, or
+    // when the page cannot be read, the contact is asked for as before.
+    if (!initialContact && opts.profile && opts.metaContact !== false) {
+      const read = typeof opts.metaContact === 'function' ? opts.metaContact : (o => require('./login').metaContact(o));
+      const got = await ui.busy(t('Meta のアカウントセンターから連絡先を読んでいます'), () => read({profile: opts.profile})).catch(() => null);
+      if (got?.ok && got.contacts?.length) { initialContact = got.contacts[0]; candidates = got.contacts.slice(); }
+    }
     for (let attempt = 1; ; attempt++) {
-      contact = await ui.ask(t('Muse にログインしているメールアドレス'), {hint: t('電話番号なら +81…'), placeholder: 'you@example.com', initial: initialContact});
+      // A remembered contact is used as it is on the first try (2026-12-11: asked only to press
+      // Enter). Shown masked; a send it fails on re-asks below, as before.
+      if (attempt === 1 && initialContact) { contact = initialContact; ui.info(t('覚えている宛先（{contact}）に認証コードを送ります。', {contact: maskContact(initialContact)})); }
+      else contact = await ui.ask(t('Muse にログインしているメールアドレス'), {hint: t('電話番号なら +81…'), placeholder: 'you@example.com', initial: initialContact});
       try { s = await retryBusy(t('認証コードを送っています'), () => auth.send(contact)); break; }
       // Transient failures retry the SAME contact inside retryBusy and never reach here;
       // re-asking the contact is only for failures the input could actually fix. The old
       // loop spent its 3 attempts on network/429 errors and blamed the contact (c17 #11).
       catch (e) { if (attempt >= 3 || transient(e) || e.status === 401 || e.status === 403) throw e; ui.info(t('{message} もう一度入力してください。', {message: e.message})); }
     }
-    ui.info(t('{contact} にコードを送りました。', {contact}));
+    ui.info(t('{contact} にコードを送りました。', {contact: maskContact(contact)}));
     let resends = 0;
     for (let tries = 0; ;) {
       // The resend word was a hidden feature (fourth audit M23): name it in the hint.
-      const raw = await ui.ask(t('届いた認証コード'), {placeholder: '123456', hint: t('届かないときは resend と入力すると送り直せます')});
+      const raw = await ui.ask(t('届いた認証コード'), {placeholder: '123456', hint: t('届かないときは resend と入力すると送り直せます') + (candidates.length > 1 || initialContact ? ' ' + t('別の宛先に送るときは other') : '')});
       const word = typeof raw === 'string' ? raw.trim() : raw;
       // Resend path (audit #191): typing resend asks for a fresh code instead of
       // burning the remaining tries on a code that never arrived. It is capped and a
@@ -271,10 +294,20 @@ async function pcLogin(web, ui, opts = {}) {
       // three tries — two wrong codes, a resend, then one more wrong code used to
       // end the whole login. A FAILED resend delivered no new code, so it resets
       // nothing.
+      // Another address (2026-12-11): the next of the contact points read from Meta, or one typed
+      // in when there is none left. Sent there at once; the try count starts again.
+      if (word === 'other' || word === '別') {
+        const next = candidates[candidates.indexOf(contact) + 1];
+        const other = next || await ui.ask(t('Muse にログインしているメールアドレス'), {hint: t('電話番号なら +81…'), placeholder: 'you@example.com'});
+        if (typeof other !== 'string' || !other.trim()) continue;
+        try { s = await retryBusy(t('認証コードを送っています'), () => auth.send(other.trim())); contact = other.trim(); ui.info(t('{contact} にコードを送りました。', {contact: maskContact(contact)})); tries = 0; resends = 0; }
+        catch (e) { ui.info(t('{message} 送れませんでした。届いているコードがあれば入力してください。', {message: e.message})); }
+        continue;
+      }
       if (word === 'resend' || word === '再送') {
         if (resends >= 3) { ui.info(t('再送は3回までです。届いたコードを入力するか、しばらく待ってから最初からやり直してください。')); continue; }
         resends++;
-        try { s = await retryBusy(t('認証コードを送っています'), () => auth.send(contact)); ui.info(t('{contact} にコードを送りました。', {contact})); tries = 0; }
+        try { s = await retryBusy(t('認証コードを送っています'), () => auth.send(contact)); ui.info(t('{contact} にコードを送りました。', {contact: maskContact(contact)})); tries = 0; }
         catch (e) { ui.info(t('{message} 再送できませんでした。届いているコードがあれば入力してください。', {message: e.message})); }
         continue;
       }
@@ -331,6 +364,15 @@ async function pcLogin(web, ui, opts = {}) {
     if (s.phase !== 'authenticated') throw new Error(t('想定外の認証状態です: {phase}', {phase: s.phase}));
     return auth;
   } finally { ui.close?.(); }
+}
+
+// The account's SDK tokens are used up (muse.ai allows {max}). The message is the terminal's;
+// code and url let a window (the GUI's setup, src/server/setup.js) offer the token page and a
+// retry instead of pointing at a command.
+const SDK_TOKENS_URL = 'https://gadgets.muse.ai/settings/sdk-tokens';
+function tokenLimitError(max) {
+  return Object.assign(new Error(t('この muse.ai アカウントの SDK トークンが上限（{max} 個）に達しています。使っていないトークンを muse.ai 側で削除してから、もう一度 `muser pc-login` を実行してください。', {max})),
+    {code: 'sdk-token-limit', url: SDK_TOKENS_URL, max});
 }
 
 module.exports = {createAuth, pcLogin, plainUi, contactFileFor, savedContact, savedContactInfo, rememberContact, maskContact, normalizeOtpCode};

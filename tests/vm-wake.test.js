@@ -37,6 +37,16 @@ test('an updating VM is waited out without a wake request', async () => {
   assert.ok(!web.calls.some(c => c.startsWith('POST')));
 });
 
+test('an UNKNOWN VM is woken; true when it comes up or the state stays UNKNOWN (real 502 on 2026-12-04)', async () => {
+  const up = fakeWeb(['UNKNOWN', 'UNKNOWN', 'RUNNING']);
+  assert.equal(await wakeVm(up, fast), true);
+  assert.ok(up.calls.includes('POST /api/hatch/vm/wake {"vm_id":"vm-1","retry_count":0}'), up.calls.join('\n'));
+  const silent = fakeWeb(['UNKNOWN']);
+  assert.equal(await wakeVm(silent, fast), true, 'the state cannot tell, so connect once more');
+  assert.equal(await wakeVm(fakeWeb(['UNKNOWN'], {wakeFails: true}), fast), false);
+  assert.equal(await wakeVm(fakeWeb(['UNKNOWN', 'STOPPED']), fast), false);
+});
+
 test('a refused wake, a VM that never comes up, or another state gives false', async () => {
   assert.equal(await wakeVm(fakeWeb(['SUSPENDED'], {wakeFails: true}), fast), false);
   assert.equal(await wakeVm(fakeWeb(['SUSPENDED']), fast), false);

@@ -472,6 +472,8 @@ class Focus {
     this.revision = 0; this.changes = []; this.progressRevision = 0; this.operations = 0; this.nextEvidence = 1; this.required = !automatic;
     this.rev = 0; // wave 9 (2): the saved state's version — 0 until first saved, +1 on every successful save (src/agent.js persistFocus owns the increments)
     this.reviewed = false; this.stalled = 0; this.lastSignature = ''; this.halted = false; this.awaitingInput = false;
+    this.stalledLegs = 0; // consecutive legs that ended 'stalled' with no verified progress: automatic continuation gives up after the second (see agent.js afterFocus) instead of re-reporting the same state until the leg cap
+    this.legProgressRevision = 0; this.legMetCount = 0; // progress snapshot at this leg's start: a stalled stop counts toward stalledLegs only when the leg made no progress at all
     this.resumed = false; this.legRevision = 0; this.legReported = false; this.legGoal = ''; this.question = ''; this.ask = null; this.legEngaged = false;
     this.interruptedQuestion = ''; // the question a resumeLeg last cleared without an answer, named in resumeNote so Muse can ask it again
     this.legFromUser = false; this.manualLeg = false; // this leg was started by a real user message (not an automatic continuation)
@@ -480,7 +482,7 @@ class Focus {
     this.sessionCwd = sessionCwd || ''; // the agent's session directory: cwd spellings are compared against it
     // Background runs are shared across Focus instances when the caller hands in a
     // map: a run started under one Focus may finish (and be collected) under another.
-    this.background = sharedBackground instanceof Map ? sharedBackground : new Map(); // shell id -> {command, revision}: runs that went to the background
+    this.background = sharedBackground instanceof Map ? sharedBackground : new Map(); // shell id -> {command, revision, focusId}: runs that went to the background (shared so any Focus can collect a finished run; the wait in agent.js counts only the owner's runs)
   }
   get active() { return this.required || this.criteria.length > 0; }
   beginRound() {
@@ -560,10 +562,15 @@ class Focus {
     // with no picker data behind it (deep #61).
     this.question = '';
     this.resumed = true; this.legRevision = this.revision; this.legReported = false; this.legGoal = String(nextGoal); this.legEngaged = false;
+    this.legProgressRevision = this.progressRevision; this.legMetCount = this.criteria.filter(c => c.status === 'met').length;
     // An automatic continuation leg (afterFocus / afterGoal) also resumes, but no user
     // message stands behind it: it must not satisfy a manual criterion (#33) and must not
     // replace the task with a new one (#36). Only a leg a real user message started may.
     this.legFromUser = !!fromUser; this.manualLeg = !!fromUser;
+    // A real user message earns the task a fresh start; an automatic
+    // continuation keeps the no-progress leg count, or a task that can make
+    // no progress would be re-reported leg after leg until the leg cap.
+    if (fromUser) this.stalledLegs = 0;
   }
   // Told to Muse at the start of a resumed leg: without it Muse saw only the follow-up and the
   // generic "call focus.plan" instruction, planned the follow-up and was refused (criteria fixed).
@@ -660,7 +667,7 @@ class Focus {
       // the new_task replacement entirely for zero-criteria tasks.
       if (newTask && this.resumed && this.legFromUser && !this.legCheckpointed && this.legGoal) {
         Object.defineProperty(this, 'goal', {value: this.legGoal, enumerable: true, configurable: true});
-        Object.assign(this, {id: crypto.randomUUID(), rev: 0, criteria: items, required: true, resumed: false, legGoal: '', reviewed: false, stalled: 0, lastSignature: '', legReported: true, criteriaAllMet: false, round: Math.min(this.round, 1), question: '', ask: null, interruptedQuestion: ''});
+        Object.assign(this, {id: crypto.randomUUID(), rev: 0, criteria: items, required: true, resumed: false, legGoal: '', reviewed: false, stalled: 0, lastSignature: '', stalledLegs: 0, legProgressRevision: this.progressRevision, legMetCount: 0, legReported: true, criteriaAllMet: false, round: Math.min(this.round, 1), question: '', ask: null, interruptedQuestion: ''});
         return this.snapshot();
       }
       this.criteria = items; this.required = true; this.legReported = true; return this.snapshot();
@@ -681,7 +688,7 @@ class Focus {
       // not stop needs_input waiting for its answer. The replacement also restarts the round budget:
       // a task replaced in round 3 of 3 is not instantly at its limit.
       Object.defineProperty(this, 'goal', {value: this.legGoal, enumerable: true, configurable: true});
-      Object.assign(this, {id: crypto.randomUUID(), rev: 0, criteria: items, required: true, resumed: false, legGoal: '', reviewed: false, stalled: 0, lastSignature: '', legReported: true, criteriaAllMet: false, round: Math.min(this.round, 1), question: '', ask: null, interruptedQuestion: ''});
+      Object.assign(this, {id: crypto.randomUUID(), rev: 0, criteria: items, required: true, resumed: false, legGoal: '', reviewed: false, stalled: 0, lastSignature: '', stalledLegs: 0, legProgressRevision: this.progressRevision, legMetCount: 0, legReported: true, criteriaAllMet: false, round: Math.min(this.round, 1), question: '', ask: null, interruptedQuestion: ''});
       return this.snapshot();
     }
     if (!kept) throw new Error('Completion criteria are fixed for this task: existing criteria cannot be removed or changed, but new ones may be appended. Ask the user to clarify the goal instead of removing or weakening a criterion.' +
@@ -778,7 +785,7 @@ class Focus {
     // nothing yet; shell.output of it after it ends with exit code 0 is that command's
     // evidence, dated from when it started. Before, such a command criterion could never be met.
     if (call.command === 'system.run' && payload.shell_id && result.ok) {
-      this.background.set(String(payload.shell_id), {command: runCommand, cwd: runCwd, shell: runShell, revision: this.revision});
+      this.background.set(String(payload.shell_id), {command: runCommand, cwd: runCwd, shell: runShell, revision: this.revision, focusId: this.id});
       // The (possibly shared) map is capped, but only runs whose completion was
       // already collected (counted) are forgotten, oldest first: evicting a run
       // that is still running — or finished but not yet collected — made its
@@ -1001,6 +1008,19 @@ class Focus {
     }
     return '';
   }
+  // 2026-12-12 (session 04feb122): a checkpoint refused for out-of-date evidence, again and
+  // again. Muse re-ran the check of the one criterion named in the refusal; that command run
+  // made the other criterion's command evidence out of date, the next refusal named that one,
+  // and the two took turns for 384 refusals. From the second such refusal since the last
+  // accepted checkpoint, the refusal says how to break the cycle: re-check every criterion
+  // reported met in one run, then checkpoint at once. (The user's own words that ended it.)
+  staleCheckpointHint(checks) {
+    this.staleCheckpoints = (this.staleCheckpoints || 0) + 1;
+    if (this.staleCheckpoints < 2) return '';
+    const ids = checks.filter(x => x?.status === 'met' && this.criteria.some(c => c.id === x.id && c.kind !== 'manual')).map(x => x.id);
+    return ' This is checkpoint refusal ' + this.staleCheckpoints + ' in a row for out-of-date evidence: a command run that is not a criterion\'s own declared verification command makes every earlier command result out of date, so re-checking one criterion at a time can never line up.' +
+      ' Re-check ' + (ids.length ? ids.join(', ') : 'every criterion you report met') + ' together now: put all their checks into ONE system.run (chain them), then make any code.read / code.grep you still need (one evidence alone cannot mark three or more inspection criteria met), and call focus.checkpoint right after, with no other command in between, citing only evidence from that run and those reads.';
+  }
   checkpoint(value) {
     this.legEngaged = true; // an attempted report is engagement too, even when it is refused
     if (!this.criteria.length) throw new Error('Call focus.plan before reporting completion.');
@@ -1047,7 +1067,8 @@ class Focus {
         const proof = refs.map(id => this.evidence.find(e => e.id === id));
         if (!proof.length) throw new Error(c.id + ' needs successful, current verification tool evidence: cite at least one evidence ID.');
         const problems = refs.map(id => this.evidenceProblem(id)).filter(Boolean);
-        if (problems.length) throw new Error(c.id + ' needs successful, current verification tool evidence: ' + problems.join('; ') + '.');
+        if (problems.length) throw new Error(c.id + ' needs successful, current verification tool evidence: ' + problems.join('; ') + '.' +
+          (problems.some(x => / is out of date: /.test(x)) ? this.staleCheckpointHint(checks) : ''));
         if (c.kind === 'command' && !proof.some(e => provesCommand(e, c))) {
           // When the same command DID run successfully but in another directory or
           // shell, say so: naming only the command sent Muse re-running it in the
@@ -1075,6 +1096,7 @@ class Focus {
       return {...c, status: entry.status, evidence: refs, reason: reason.slice(0, 1000)};
     });
     this.criteria = next; this.reviewed = true; this.legReported = true; this.legCheckpointed = true;
+    this.staleCheckpoints = 0;
     this.criteriaAllMet = next.every(c => c.status === 'met');
     return this.snapshot();
   }
@@ -1146,7 +1168,13 @@ class Focus {
     if (workersPending || backgroundPending) { this.reason = backgroundPending && !workersPending ? t('バックグラウンド実行がまだ動作中です。完了を報告する前に結果を回収してください。') : t('タスクエージェントがまだ作業中です。完了を報告する前に結果を回収してください。'); return {continue: true, status: 'running', reason: this.reason}; }
     const signature = JSON.stringify([this.progressRevision, this.criteria.filter(c => c.status === 'met').map(c => c.id)]);
     this.stalled = signature === this.lastSignature ? this.stalled + 1 : 0; this.lastSignature = signature;
-    if (this.stalled >= 1) return this.stop('stalled', t('2ラウンド続けて、新しく確認できた条件も成功した変更操作もありません。'));
+    // The leg-level count behind afterFocus's give-up: a stalled stop counts
+    // only when the WHOLE leg made no verified progress (no successful change
+    // or verification, no newly met criterion since the leg started). A leg
+    // that progressed before its quiet final round resets the count instead.
+    const progressed = this.progressRevision !== this.legProgressRevision || this.criteria.filter(c => c.status === 'met').length !== this.legMetCount;
+    if (this.stalled >= 1) { this.stalledLegs = progressed ? 0 : (this.stalledLegs || 0) + 1; return this.stop('stalled', t('2ラウンド続けて、新しく確認できた条件も成功した変更操作もありません。')); }
+    if (progressed) this.stalledLegs = 0;
     if (this.round >= this.maxRounds) return this.stop('limit', t('自動続行のラウンド上限に達しました。'));
     // Broad fix (2026-11-04, hung bg-notification session 69ba…): a round with no
     // criteria at all must not continue to another round, even when a state-changing
@@ -1179,7 +1207,7 @@ class Focus {
   }
   snapshot() {
     return JSON.parse(JSON.stringify({id: this.id, goal: this.goal, status: this.status, reason: this.reason, round: this.round, maxRounds: this.maxRounds,
-      criteria: this.criteria, evidence: this.evidence, revision: this.revision, rev: this.rev, ask: this.ask || null}));
+      criteria: this.criteria, evidence: this.evidence, revision: this.revision, rev: this.rev, stalledLegs: this.stalledLegs || 0, ask: this.ask || null}));
   }
   // Full Focus state as plain JSON, for the per-session side file (weakness 3,
   // 2026-11-06): everything a resumed leg needs — goal, criteria, evidence,
@@ -1193,7 +1221,8 @@ class Focus {
       criteria: this.criteria, evidence: this.evidence,
       revision: this.revision, changes: this.changes, progressRevision: this.progressRevision,
       operations: this.operations, nextEvidence: this.nextEvidence, required: this.required,
-      reviewed: this.reviewed, stalled: this.stalled, lastSignature: this.lastSignature,
+      reviewed: this.reviewed, stalled: this.stalled, lastSignature: this.lastSignature, stalledLegs: this.stalledLegs || 0,
+      legProgressRevision: this.legProgressRevision || 0, legMetCount: this.legMetCount || 0,
       halted: this.halted, awaitingInput: this.awaitingInput,
       resumed: this.resumed, leg: this.leg, legRevision: this.legRevision, legReported: this.legReported,
       legGoal: this.legGoal, question: this.question, ask: this.ask, interruptedQuestion: this.interruptedQuestion,
@@ -1240,7 +1269,7 @@ class Focus {
     f.revision = num(data.revision, 0); f.progressRevision = num(data.progressRevision, 0);
     f.rev = Number.isFinite(data.rev) && data.rev > 0 ? Math.floor(data.rev) : 0; // a pre-rev file (or a hand edit) reads as version 0
     f.operations = num(data.operations, 0); f.nextEvidence = num(data.nextEvidence, 1); f.required = bool(data.required);
-    f.reviewed = bool(data.reviewed); f.stalled = num(data.stalled, 0); f.lastSignature = str(data.lastSignature);
+    f.reviewed = bool(data.reviewed); f.stalled = num(data.stalled, 0); f.lastSignature = str(data.lastSignature); f.stalledLegs = num(data.stalledLegs, 0); f.legProgressRevision = num(data.legProgressRevision, 0); f.legMetCount = num(data.legMetCount, 0);
     f.halted = bool(data.halted); f.awaitingInput = bool(data.awaitingInput);
     f.resumed = bool(data.resumed); f.leg = num(data.leg, 0); f.legRevision = num(data.legRevision, 0); f.legReported = bool(data.legReported);
     f.legGoal = str(data.legGoal); f.question = str(data.question); f.interruptedQuestion = str(data.interruptedQuestion);

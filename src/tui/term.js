@@ -70,31 +70,36 @@ const ANSI_SRC = '\\x1b\\[[0-?]*[ -/]*[@-~]' +
   '|\\x1b[ -/]*[0-~]';
 const ANSI = new RegExp(ANSI_SRC, 'g');
 const ANSI_AT = new RegExp(ANSI_SRC, 'y'); // sticky twin for tokens(): match at one spot only
-function strip(s) { return String(s).replace(ANSI, ''); }
+function strip(s) {
+  const str = String(s);
+  return str.indexOf('\x1b') === -1 ? str : str.replace(ANSI, '');
+}
 
 // Combining marks (Unicode categories Mn / Me / Mc) print on their base glyph and add no
 // cells. The old hand list stopped at U+036F, so decomposed dakuten (U+3099/U+309A), Arabic
 // vowel signs (U+064B…) and Devanagari virama (U+094D) each counted a cell (fix2 c10 #8).
 // The mark blocks sit below U+2E80, with a few strays inside the CJK range named singly.
 const MARK = /[\p{Mn}\p{Me}\p{Mc}]/u;
-function cp(ch) {
-  const code = ch.codePointAt(0);
+function cpCode(code, ch) {
+  if (code >= 0x20 && code < 0x7f) return 1;
   if (code < 32 || (code >= 0x7f && code < 0xa0)) return 0;
   if ((code >= 0x300 && code <= 0x36f) || (code >= 0x200b && code <= 0x200f) || code === 0xfe0f || (code >= 0xfe00 && code <= 0xfe0e) ||
       code === 0x61c || (code >= 0x2060 && code <= 0x2064) || code === 0xfeff || (code >= 0xfff9 && code <= 0xfffb)) return 0;
   if (code === 0x302e || code === 0x302f || code === 0x3099 || code === 0x309a ||
-      ((code >= 0x300 && code < 0x2e80) || (code >= 0xa700 && code <= 0xab5f) || (code >= 0xfe20 && code <= 0xfe2f)) && MARK.test(ch)) return 0;
+      ((code >= 0x300 && code < 0x2e80) || (code >= 0xa700 && code <= 0xab5f) || (code >= 0xfe20 && code <= 0xfe2f)) && MARK.test(ch ?? String.fromCodePoint(code))) return 0;
   if ((code >= 0x1100 && code <= 0x115f) || (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) || (code >= 0xac00 && code <= 0xd7a3) ||
       (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe30 && code <= 0xfe4f) || (code >= 0xff00 && code <= 0xff60) || (code >= 0xffe0 && code <= 0xffe6) ||
       (code >= 0x1f300 && code <= 0x1f64f) || (code >= 0x1f900 && code <= 0x1f9ff) || (code >= 0x1f680 && code <= 0x1f6ff) ||
       (code >= 0x1f7e0 && code <= 0x1f7f0) || (code >= 0x1fa70 && code <= 0x1faff) || (code >= 0x20000 && code <= 0x3fffd)) return 2;
   return 1;
 }
+function cp(ch) { return cpCode(ch.codePointAt(0), ch); }
 // Width by grapheme cluster (Intl.Segmenter): a ZWJ sequence (👨‍👩‍👧), a base + skin-tone modifier,
 // or a letter + combining marks is ONE printed glyph, so only the cluster's first code point
 // counts — the old per-code-point sum counted the modifier / ZWJ parts again and over-measured.
 const segmenter = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, {granularity: 'grapheme'}) : null;
 function clusterWidth(cluster) {
+  if (cluster.length === 1) return cpCode(cluster.charCodeAt(0), cluster);
   if (cluster.includes('⃣')) return 2; // keycap sequences print wide
   // VS16 (U+FE0F) asks for emoji presentation: a narrow base (❤ U+2764, ☀ U+2600,
   // © U+00A9) then prints two cells wide, not one (fix2 third M13).
@@ -102,31 +107,72 @@ function clusterWidth(cluster) {
   // A flag is two regional indicators in one cluster and prints 2 cells;
   // cp() scores a lone regional indicator 1 (it is below the emoji ranges),
   // so width('🇯🇵') came out 1 for a 2-cell glyph (recovery scan).
-  const cps = [...cluster];
-  if (cps.length >= 2 && cps[0].codePointAt(0) >= 0x1f1e6 && cps[0].codePointAt(0) <= 0x1f1ff && cps[1].codePointAt(0) >= 0x1f1e6 && cps[1].codePointAt(0) <= 0x1f1ff) return 2;
-  return cp(String.fromCodePoint(cluster.codePointAt(0)));
+  const c0 = cluster.codePointAt(0);
+  if (c0 >= 0x1f1e6 && c0 <= 0x1f1ff) {
+    const step0 = c0 > 0xffff ? 2 : 1;
+    if (cluster.length > step0) {
+      const c1 = cluster.codePointAt(step0);
+      if (c1 >= 0x1f1e6 && c1 <= 0x1f1ff) return 2;
+    }
+  }
+  return cpCode(c0);
+}
+function isClusterJoinerCode(code) {
+  return (code >= 0x300 && code <= 0x36f) || code === 0x200d || code === 0x20e3 ||
+    (code >= 0xfe00 && code <= 0xfe0f) || (code >= 0x1f1e6 && code <= 0x1f1ff) ||
+    (code >= 0x1f3fb && code <= 0x1f3ff) || (code >= 0xe0020 && code <= 0xe007f);
 }
 // Can any code point here join a grapheme cluster (combining marks, ZWJ, variation
 // selectors, skin tones, regional indicators, keycap / tag sequences)? Per-code-point
 // widths are exact when not, and width() is called per character by the wrapping code,
 // so segmenting everything was slow.
 function needsCluster(str) {
-  for (const ch of str) { const code = ch.codePointAt(0); if ((code >= 0x300 && code <= 0x36f) || code === 0x200d || code === 0x20e3 || (code >= 0xfe00 && code <= 0xfe0f) || (code >= 0x1f1e6 && code <= 0x1f1ff) || (code >= 0x1f3fb && code <= 0x1f3ff) || (code >= 0xe0020 && code <= 0xe007f)) return true; }
+  for (let i = 0; i < str.length; i++) {
+    const u = str.charCodeAt(i);
+    if (u < 0x300) continue;
+    let code = u;
+    if (u >= 0xd800 && u <= 0xdbff && i + 1 < str.length) {
+      const lo = str.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) { code = ((u - 0xd800) << 10) + (lo - 0xdc00) + 0x10000; i++; }
+    }
+    if (isClusterJoinerCode(code)) return true;
+  }
   return false;
 }
 const TAB = 8; // terminals advance a tab to the next multiple-of-8 stop (fix2 c10 #10)
 const tabWidth = col => TAB - (col % TAB);
+function widthNoTab(str) {
+  let w = 0;
+  for (let i = 0; i < str.length; i++) {
+    const u = str.charCodeAt(i);
+    if (u >= 0x20 && u < 0x7f) { w++; continue; }
+    let code = u;
+    if (u >= 0xd800 && u <= 0xdbff && i + 1 < str.length) {
+      const lo = str.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) { code = ((u - 0xd800) << 10) + (lo - 0xdc00) + 0x10000; i++; }
+    }
+    if (segmenter && isClusterJoinerCode(code)) {
+      let sw = 0;
+      for (const {segment} of segmenter.segment(str)) sw += clusterWidth(segment);
+      return sw;
+    }
+    w += cpCode(code);
+  }
+  return w;
+}
 function width(s) {
-  const str = strip(s);
+  const raw = String(s);
+  if (!raw.length) return 0;
+  const str = raw.indexOf('\x1b') === -1 ? raw : raw.replace(ANSI, '');
+  if (!str.length) return 0;
   // A tab's width depends on the column it lands on, so measure the runs between tabs
   // and advance each tab to the next stop.
-  if (str.includes('\t')) {
+  if (str.indexOf('\t') !== -1) {
     let w = 0; const parts = str.split('\t');
-    for (let i = 0; i < parts.length; i++) { w += width(parts[i]); if (i < parts.length - 1) w += tabWidth(w); }
+    for (let i = 0; i < parts.length; i++) { w += widthNoTab(parts[i]); if (i < parts.length - 1) w += tabWidth(w); }
     return w;
   }
-  if (!needsCluster(str) || !segmenter) { let w = 0; for (const ch of str) w += cp(ch); return w; }
-  let w = 0; for (const {segment} of segmenter.segment(str)) w += clusterWidth(segment); return w;
+  return widthNoTab(str);
 }
 
 // Walk a styled string cell by cell, keeping escape codes attached. One token per
@@ -203,4 +249,4 @@ function frames(text) {
   }).join('\n');
 }
 
-module.exports = {frames, c, strip, width, truncate, wrap, pad, cols, ESC, rgb, rgbTo256, truecolor, on};
+module.exports = {frames, c, strip, width, truncate, wrap, pad, cols, ESC, rgb, rgbTo256, truecolor, on, cp, cpCode, clusterWidth, tokens};

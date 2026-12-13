@@ -32,9 +32,13 @@ export function drawStatus(e, ctx) {
   if (!a.client || !a.session) return null;
   const W = ctx.W, cols = ctx.cols;
   const gwStatus = a.client.status === 'connected' ? t('接続中') : a.client.status === 'demo' ? 'demo' : String(a.client.status || '');
+  const localP = a.local ? a.provider : null;
   const rows = [
-    ['Muse', ctrl.museName + c.faint('  ' + t('ゲートウェイ') + ' ' + gwStatus)],
-    [t('端末'), a.constructor.DEVICE + (a.nodeSlot?.slot ? c.faint('  ' + t('窓 {n}', {n: a.nodeSlot.slot})) : '') + '  ' + (a.device?.connected ? c.green(t('接続中')) : c.red(t('未接続')))],
+    // A local model answers this chat: its row leads, and the Muse gateway / device
+    // rows say they are not used here (neutral) instead of reading as disconnected.
+    ...(localP ? [[t('モデル'), require('../../../../providers.js').display(localP.label, localP.model) + c.faint('  ' + localP.baseURL + (a.providerContext ? '  ' + require('../../../../providers.js').contextText(a.providerContext) : ''))]] : []),
+    ['Muse', ctrl.museName + c.faint('  ' + t('ゲートウェイ') + ' ' + (localP ? t('この会話では使いません') : gwStatus))],
+    [t('端末'), a.constructor.DEVICE + (a.nodeSlot?.slot ? c.faint('  ' + t('窓 {n}', {n: a.nodeSlot.slot})) : '') + '  ' + (localP ? c.faint(t('この会話では使いません')) : (a.device?.connected ? c.green(t('接続中')) : c.red(t('未接続'))))],
     [t('会話'), (a.session.title || t('(新規)')) + c.faint('  ' + a.session.id)],
     [t('場所'), a.cwd],
     [t('承認'), modeLabel(a.mode)],

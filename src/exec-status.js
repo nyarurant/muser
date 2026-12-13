@@ -50,20 +50,29 @@ const push = (list, item, cap) => { list.push(item); if (list.length > cap) list
 // and the session line of summary(); state / mode / account are the same kind of
 // value. Numbers, flags and the usage counters are not text either and stay as they are.
 const ID_KEYS = new Set(['session', 'account', 'mode', 'state', 'owner']);
-function sanitizedData(d) {
+const SANITIZED_MARK = Symbol('execStatusSanitized');
+const sanitizeStr = s => sanitizeText(s);
+function sanitizeItem(v, fn) {
+  if (!v || typeof v !== 'object') return v;
+  if (v[SANITIZED_MARK]) return v;
+  const clean = fn(v);
+  Object.defineProperty(clean, SANITIZED_MARK, {value: true, enumerable: false});
+  return clean;
+}
+function sanitizedData(d, cleanLog = null) {
   const out = {};
-  for (const [k, v] of Object.entries(d)) out[k] = typeof v === 'string' && !ID_KEYS.has(k) ? sanitizeText(v) : v;
-  if (Array.isArray(out.log)) out.log = out.log.map(l => sanitizeText(l));
-  if (Array.isArray(out.progress)) out.progress = out.progress.map(p => p && typeof p === 'object' ? {...p, message: sanitizeText(p.message ?? '')} : p);
-  if (Array.isArray(out.steps)) out.steps = out.steps.map(s => s && typeof s === 'object'
-    ? {...s, ...(typeof s.title === 'string' ? {title: sanitizeText(s.title)} : {}), ...(typeof s.detail === 'string' ? {detail: sanitizeText(s.detail)} : {})} : s);
-  if (Array.isArray(out.toolLog)) out.toolLog = out.toolLog.map(t => t && typeof t === 'object'
-    ? {...t, ...(typeof t.command === 'string' ? {command: sanitizeText(t.command)} : {}), ...(typeof t.summary === 'string' ? {summary: sanitizeText(t.summary)} : {}), ...(typeof t.error === 'string' ? {error: sanitizeText(t.error)} : {})} : t);
-  if (Array.isArray(out.todos)) out.todos = out.todos.map(t => t && typeof t === 'object' ? {...t, ...(typeof t.content === 'string' ? {content: sanitizeText(t.content)} : {})} : t);
+  for (const [k, v] of Object.entries(d)) out[k] = typeof v === 'string' && !ID_KEYS.has(k) ? sanitizeStr(v) : v;
+  if (Array.isArray(out.log)) {
+    if (cleanLog && cleanLog.length === out.log.length) out.log = cleanLog.slice();
+    else out.log = out.log.map(l => (l && typeof l === 'object' && l[SANITIZED_MARK] ? l.s : sanitizeStr(l)));
+  }
+  if (Array.isArray(out.progress)) out.progress = out.progress.map(p => sanitizeItem(p, x => ({...x, message: sanitizeStr(x.message ?? '')})));
+  if (Array.isArray(out.steps)) out.steps = out.steps.map(s => sanitizeItem(s, x => ({...x, ...(typeof x.title === 'string' ? {title: sanitizeStr(x.title)} : {}), ...(typeof x.detail === 'string' ? {detail: sanitizeStr(x.detail)} : {})})));
+  if (Array.isArray(out.toolLog)) out.toolLog = out.toolLog.map(t => sanitizeItem(t, x => ({...x, ...(typeof x.command === 'string' ? {command: sanitizeStr(x.command)} : {}), ...(typeof x.summary === 'string' ? {summary: sanitizeStr(x.summary)} : {}), ...(typeof x.error === 'string' ? {error: sanitizeStr(x.error)} : {})})));
+  if (Array.isArray(out.todos)) out.todos = out.todos.map(t => sanitizeItem(t, x => ({...x, ...(typeof x.content === 'string' ? {content: sanitizeStr(x.content)} : {})})));
   if (out.focus) out.focus = sanitizeDeep(out.focus);
   if (out.proof) out.proof = sanitizeDeep(out.proof);
-  if (Array.isArray(out.sources)) out.sources = out.sources.map(s => s && typeof s === 'object'
-    ? {...s, ...(typeof s.label === 'string' ? {label: sanitizeText(s.label)} : {}), ...(typeof s.uri === 'string' ? {uri: sanitizeText(s.uri)} : {})} : s);
+  if (Array.isArray(out.sources)) out.sources = out.sources.map(s => sanitizeItem(s, x => ({...x, ...(typeof x.label === 'string' ? {label: sanitizeStr(x.label)} : {}), ...(typeof x.uri === 'string' ? {uri: sanitizeStr(x.uri)} : {})})));
   return out;
 }
 
@@ -111,7 +120,20 @@ function startedMs(name, file, v, now = Date.now()) {
 // One retry: a reader or AV holding the file for a moment (fifth f1-5) must not
 // demote a live run's file to "unreadable" — the retry reads it fine. A file that
 // still cannot be parsed after the retry is unreadable for this sweep.
-function readStatus(file) { for (let i = 0; i < 2; i++) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch {} } return null; }
+function readStatus(file, {checkOwner = false, allowBom = false} = {}) {
+  for (let i = 0; i < 2; i++) {
+    try { return read(file, {allowBom}); }
+    catch (e) {
+      // Only a missing file is safe to recreate. During an ownership
+      // check distinguish it from unreadable bytes and even JSON null.
+      if (checkOwner && i === 1) {
+        if (e.code === 'ENOENT') return undefined;
+        throw e;
+      }
+    }
+  }
+  return null;
+}
 // Only files of the default folder are pruned, never a --status-file of the caller's.
 function prune(now = Date.now()) {
   const d = dir();
@@ -150,6 +172,13 @@ function prune(now = Date.now()) {
   }
 }
 
+function statusStamp(file) {
+  try {
+    const st = fs.statSync(file, {bigint: true});
+    return st.ino + ':' + st.size + ':' + st.mtimeNs + ':' + st.ctimeNs;
+  } catch { return null; }
+}
+
 class ExecStatus {
   constructor({file, prompt, cwd, mode}) {
     this.file = path.resolve(file || defaultFile());
@@ -159,6 +188,9 @@ class ExecStatus {
     // for the poller. The token is this run's from birth and rides every write.
     this.owner = crypto.randomBytes(16).toString('hex');
     this.claimed = false; // true once this run's own write has landed on the file
+    this._ownershipLost = false;
+    this._lastStat = undefined; // not observed yet; null means observed missing or unreadable
+    this._logClean = []; // cached sanitized log lines parallel to this.data.log
     this.data = {version: 1, state: 'running', pid: process.pid, owner: this.owner, cwd, mode: mode || null, prompt: String(prompt || '').slice(0, 500),
       session: null, account: null, startedAt: new Date().toISOString(), updatedAt: null, tools: 0, last: null, focus: null,
       todos: [], progress: [], steps: [], toolLog: [], log: []};
@@ -169,19 +201,33 @@ class ExecStatus {
   // writeError (and returned) so a caller can tell "the run is gone" from "the file could not
   // be written" instead of polling a missing file forever.
   write() {
+    if (this._ownershipLost) return false;
     this.data.updatedAt = new Date().toISOString();
-    // Ownership (wave 15): once this run has claimed the file, a file that now
-    // carries another run's owner token — or no token at all — was written by
-    // someone else (a second run started on the same --status-file and claimed
-    // it, or a hand edit). Writing over it would erase that writer's result,
-    // so this run stops writing and says why on writeError instead. A file
-    // that cannot be read or parsed proves nothing either way (a reader or AV
-    // holding it for a moment) and is written as before. A run that has not
-    // claimed the file yet may still claim it: that first write is how a new
-    // run takes over a path its caller reused.
-    if (this.claimed) {
-      const existing = readStatus(this.file);
-      if (existing && typeof existing === 'object' && existing.owner !== this.owner) {
+    // A new run may reuse an older status file. Remember what was there
+    // before the first write attempt, not just after a successful rename:
+    // if that attempt fails, a later heartbeat or finish retry must not
+    // take over a path claimed in the meantime. The unchanged original
+    // file remains eligible for the intentional first replacement.
+    const curStat = statusStamp(this.file);
+    if (this._lastStat === undefined) {
+      this._lastStat = curStat;
+    } else if (!curStat || curStat !== this._lastStat) {
+      // Before a first successful write, a replacement cannot be ours.
+      // Its identity alone is sufficient even if its contents are locked.
+      const replacedBeforeClaim = !this.claimed && curStat !== null;
+      let existing;
+      try { if (!replacedBeforeClaim) existing = readStatus(this.file, {checkOwner: true}); }
+      catch (e) {
+        // A transient read error warrants a retry, never a blind write.
+        this.writeError = '状態ファイルの所有者を確認できません: ' + (e.code || 'invalid JSON');
+        return false;
+      }
+      if (replacedBeforeClaim || (existing !== undefined && existing?.owner !== this.owner)) {
+        // Once a successor is known, a later read failure or removal of
+        // its file must never let an old heartbeat or final retry reclaim it.
+        this._ownershipLost = true;
+        clearInterval(this.timer);
+        if (this.finalWritePending) { this.finalWritePending = false; this._clearFinishRetry(); this._removeListeners(); }
         this.writeError = '状態ファイルはほかの実行のものになっているため、書き込みを止めました';
         return false;
       }
@@ -189,8 +235,9 @@ class ExecStatus {
     const temp = this.file + '.tmp-' + process.pid + '-' + Date.now();
     try {
       fs.mkdirSync(path.dirname(this.file), {recursive: true});
-      fs.writeFileSync(temp, JSON.stringify(sanitizedData(this.data), null, 1));
+      fs.writeFileSync(temp, JSON.stringify(sanitizedData(this.data, this._logClean), null, 1));
       renameRetry(temp, this.file);
+      this._lastStat = statusStamp(this.file);
       this.claimed = true;
       this.writeError = null; this.reportedWriteError = null; // a failure after a recovery is a new incident, worth one new warning
       // A later write (a finish retry, a log line after finish) that finally lands clears
@@ -253,18 +300,46 @@ class ExecStatus {
   update(patch) { if (this.finished) return; Object.assign(this.data, patch); this.write(); }
   tool(call) {
     if (this.finished) return;
-    push(this.data.toolLog, {agent: call.agent || 'main', command: call.command, summary: String(call.summary || '').slice(0, 300), ok: !!call.ok,
-      ...(call.ok ? {} : {error: String(call.error || '').slice(0, 500)}), at: new Date().toISOString()}, CAPS.toolLog);
+    const item = {agent: call.agent || 'main', command: sanitizeStr(call.command), summary: sanitizeStr(String(call.summary || '').slice(0, 300)), ok: !!call.ok,
+      ...(call.ok ? {} : {error: sanitizeStr(String(call.error || '').slice(0, 500))}), at: new Date().toISOString()};
+    Object.defineProperty(item, SANITIZED_MARK, {value: true, enumerable: false});
+    push(this.data.toolLog, item, CAPS.toolLog);
     this.update({tools: this.data.tools + 1, last: (call.command + ' ' + String(call.summary || '')).trim().slice(0, 200)});
   }
   // One line exactly as the terminal shows it — the lines printed after the result too ("Focus
   // judgement", "to continue: …"): the state stays done, the log gets them.
-  log(line) { push(this.data.log, String(line), CAPS.log); this.write(); }
-  progress(report) { if (this.finished) return; push(this.data.progress, {agent: report?.agent || 'main', message: String(report?.message || ''), at: new Date().toISOString()}, CAPS.progress); this.write(); }
-  step(s) { if (this.finished) return; for (const x of s?.items || [s]) push(this.data.steps, {title: x?.title || '', ...(x?.detail ? {detail: x.detail} : {}), ...(x?.failed ? {failed: true} : {}), at: new Date().toISOString()}, CAPS.steps); this.write(); }
-  todos(list) { this.update({todos: Array.isArray(list) ? list.map(t => ({content: String(t?.content ?? t?.text ?? ''), status: String(t?.status || 'pending')})) : []}); }
+  log(line) {
+    const raw = String(line);
+    push(this.data.log, raw, CAPS.log);
+    push(this._logClean, sanitizeStr(raw), CAPS.log);
+    this.write();
+  }
+  progress(report) {
+    if (this.finished) return;
+    const item = {agent: report?.agent || 'main', message: sanitizeStr(String(report?.message || '')), at: new Date().toISOString()};
+    Object.defineProperty(item, SANITIZED_MARK, {value: true, enumerable: false});
+    push(this.data.progress, item, CAPS.progress);
+    this.write();
+  }
+  step(s) {
+    if (this.finished) return;
+    for (const x of s?.items || [s]) {
+      const item = {title: sanitizeStr(x?.title || ''), ...(x?.detail ? {detail: sanitizeStr(x.detail)} : {}), ...(x?.failed ? {failed: true} : {}), at: new Date().toISOString()};
+      Object.defineProperty(item, SANITIZED_MARK, {value: true, enumerable: false});
+      push(this.data.steps, item, CAPS.steps);
+    }
+    this.write();
+  }
+  todos(list) {
+    const clean = Array.isArray(list) ? list.map(t => {
+      const item = {content: sanitizeStr(String(t?.content ?? t?.text ?? '')), status: String(t?.status || 'pending')};
+      Object.defineProperty(item, SANITIZED_MARK, {value: true, enumerable: false});
+      return item;
+    }) : [];
+    this.update({todos: clean});
+  }
   finish(result) {
-    if (this.finished) return !this.finalWritePending;
+    if (this.finished) return !this.finalWritePending && !this._ownershipLost;
     this.finished = true;
     clearInterval(this.timer);
     // c21 #3: a backward clock step between start and finish must not produce a negative
@@ -275,7 +350,8 @@ class ExecStatus {
     // and forget it: keep the listeners, retry on a short timer while this process lives,
     // and let the 'exit' listener above make one last synchronous attempt. Returns
     // whether the result is on disk.
-    if (this.write()) { this._removeListeners(); return true; }
+    const written = this.write();
+    if (written || this._ownershipLost) { this._removeListeners(); return written; }
     this.finalWritePending = true;
     this.finishTries = 0;
     this.finishTimer = setInterval(() => {
@@ -295,7 +371,7 @@ class ExecStatus {
 // The file to read: the one named, else the newest run of the default folder. The pid in the
 // name is compared numerically: a plain string sort ranks "…-9999" above "…-10000", so two
 // runs started in the same second could resolve to the older one.
-function latest() {
+function latest({recordsOnly = false, allowBom = false} = {}) {
   let names = [];
   try { names = fs.readdirSync(dir()).filter(n => STATUS_NAME.test(n)); } catch {}
   if (!names.length) return null;
@@ -313,15 +389,22 @@ function latest() {
     let st = null;
     try { st = fs.statSync(file); } catch { continue; }
     if (!st || !st.isFile()) continue;
-    const v = readStatus(file);
-    if (!v || typeof v !== 'object') continue;
+    const v = readStatus(file, {allowBom});
+    // Polling needs a single run record. Keep the no-option selection
+    // unchanged for report assembly, even for an array-shaped file.
+    if (!v || typeof v !== 'object' || (recordsOnly && Array.isArray(v))) continue;
     if (v.version !== undefined && v.version !== 1) continue; // a format this build does not know is not accepted as a run (wave 15)
     const ms = startedMs(n, file, v);
     if (!best || ms > best.ms || (ms === best.ms && nameSort(n, best.name) > 0)) best = {name: n, ms};
   }
   return best ? path.join(dir(), best.name) : null;
 }
-function read(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+// Only CLI polling opts in for Windows-re-saved files. Reports, cached
+// discovery and writer-side checks retain strict JSON reads.
+function read(file, {allowBom = false} = {}) {
+  const raw = fs.readFileSync(file, 'utf8');
+  return JSON.parse(allowBom ? raw.replace(/^\uFEFF/, '') : raw);
+}
 function alive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
 
 // Exit code of `--status`: the run's own (0 / 2 / 1 / 130) once it ended; 4 while it runs; 5 when
@@ -369,6 +452,11 @@ function code(v, opts) {
 }
 function ago(iso, now) { const ms = now - Date.parse(iso); if (!Number.isFinite(ms)) return '?'; const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm' + String(s % 60).padStart(2, '0') + 's'; }
 const MARK = {completed: '✓', in_progress: '▶', pending: '☐'};
+// The two session references already accepted by sessionIds(). Resolve
+// them only for lookup and display, leaving the status record intact.
+function sessionIdOf({session}) {
+  return typeof session === 'string' ? session : typeof session?.id === 'string' ? session.id : null;
+}
 // Lines, plain text, in English: they are read by agents (the reply itself is as Muse wrote it).
 function summary(v, {now = Date.now(), isAlive = alive, logLines = 3} = {}) {
   if (!v || typeof v !== 'object' || typeof v.state !== 'string') return 'gone · unreadable status file';
@@ -380,7 +468,8 @@ function summary(v, {now = Date.now(), isAlive = alive, logLines = 3} = {}) {
   // null used to print that raw value next to a state it did not belong to.
   if (['done', 'interrupted', 'failed'].includes(s) && Number.isInteger(v.exit)) head.push('exit ' + v.exit + (v.exit === 2 ? ' (Focus criteria not met)' : ''));
   if (v.account) head.push('account ' + v.account);
-  if (v.session) head.push('session ' + v.session);
+  const id = sessionIdOf(v);
+  if (id) head.push('session ' + id);
   head.push('tools ' + (v.tools || 0));
   const out = [head.join(' · ')];
   if (v.usage) out.push('tokens: ' + require('./turn-usage').usageText(v.usage));
@@ -408,6 +497,23 @@ function summary(v, {now = Date.now(), isAlive = alive, logLines = 3} = {}) {
   return out.join('\n');
 }
 
+const fileCache = new Map(); // file -> {stamp, value}
+const FILE_CACHE_MAX = 200;
+function readCached(file) {
+  // A same-length atomic replacement can retain the previous mtime.
+  // Use the writer's identity stamp so a finished job is not still open.
+  const stamp = statusStamp(file);
+  if (!stamp) { fileCache.delete(file); return null; }
+  const hit = fileCache.get(file);
+  if (hit?.stamp === stamp) return hit.value;
+  const v = readStatus(file);
+  if (v && typeof v === 'object') {
+    if (fileCache.size >= FILE_CACHE_MAX) fileCache.delete(fileCache.keys().next().value);
+    fileCache.set(file, {stamp, value: v});
+  }
+  return v;
+}
+
 // The conversations the exec runs on record (the default status files, newest KEEP) belong to.
 // Exec conversations made before sessions carried origin: 'exec' have no other trace of being
 // exec work, and conversation lists (GUI, phone) leave exec work out. Read at most every few
@@ -415,15 +521,17 @@ function summary(v, {now = Date.now(), isAlive = alive, logLines = 3} = {}) {
 let idsCache = null;
 function sessionIds({now = Date.now(), ttlMs = 5000} = {}) {
   const d = dir();
-  if (idsCache && idsCache.dir === d && now - idsCache.at < ttlMs) return idsCache.ids;
+  // A clock correction must not make a stale list younger than zero.
+  if (idsCache && idsCache.dir === d && now >= idsCache.at && now - idsCache.at < ttlMs) return idsCache.ids;
   const ids = new Set();
   let names = [];
   try { names = fs.readdirSync(d).filter(n => n.endsWith('.json')); } catch {}
   for (const n of names) {
     try {
-      const j = JSON.parse(fs.readFileSync(path.join(d, n), 'utf8'));
+      const j = readCached(path.join(d, n));
+      if (!j || typeof j !== 'object') continue;
       if (j.version !== undefined && j.version !== 1) continue; // unknown format: not accepted (wave 15, as in verdict/latest)
-      const id = typeof j.session === 'string' ? j.session : (j.session && typeof j.session.id === 'string' ? j.session.id : null);
+      const id = sessionIdOf(j);
       if (id) ids.add(id);
     } catch {}
   }
@@ -431,4 +539,4 @@ function sessionIds({now = Date.now(), ttlMs = 5000} = {}) {
   return ids;
 }
 
-module.exports = {sessionIds, ExecStatus, defaultFile, dir, prune, KEEP, HEARTBEAT_MS, STALE_MS, CAPS, latest, read, summary, code, verdict, RUNNING, GONE};
+module.exports = {sessionIdOf, sessionIds, readCached, ExecStatus, defaultFile, dir, prune, KEEP, HEARTBEAT_MS, STALE_MS, CAPS, latest, read, summary, code, verdict, RUNNING, GONE};

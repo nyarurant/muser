@@ -79,6 +79,21 @@ test('weakness 4: focusBackgroundPending only counts shells still running', () =
   try { a.close(); } catch {}
 });
 
+test('a background run holds only the Focus that started it open, not later tasks in the window', () => {
+  const a = makeAgent(null);
+  const first = new Focus('Start the watcher', {sessionCwd: a.cwd, sharedBackground: a.focusBackground});
+  const later = new Focus('Unrelated question', {sessionCwd: a.cwd, sharedBackground: a.focusBackground});
+  const sh = {id: 'bg1', running: true};
+  a.shells.list.set('bg1', sh);
+  // Registered the way observe() registers it since 2026-11-10: with its owner.
+  first.background.set('bg1', {command: 'node watch.mjs', revision: 0, focusId: first.id});
+  assert.equal(a.focusBackgroundPending(first), true, 'the owner still waits on its own run');
+  assert.equal(a.focusBackgroundPending(later), false, 'a later task is not held open by a leftover watcher');
+  sh.running = false;
+  assert.equal(a.focusBackgroundPending(first), false, 'and the owner stops waiting once it ends');
+  try { a.close(); } catch {}
+});
+
 test('weakness 4: a 12-second background test costs no waiting round and never goes stalled', async (t) => {
   const a = makeAgent(t);
   const order = []; let round = 0; const started = Date.now(); let eid; let focus;
@@ -140,6 +155,29 @@ test('weakness 4: Esc during the background wait stops at once', async (t) => {
   assert.equal(round, 1, 'no new round starts while the run is pending');
   assert.ok(elapsed < 5000, 'Esc stops the wait at once: ' + elapsed + 'ms');
   assert.equal(a.lastFocus?.status, 'stopped');
+});
+
+test('a user message queued during the background wait ends the wait and yields the leg', async (t) => {
+  const a = makeAgent(t);
+  let round = 0; const started = Date.now();
+  a.runTurn = async (w, input, opts) => {
+    round++;
+    if (round === 1) {
+      opts.focus.plan([{text: 'Tests pass', kind: 'inspection'}]);
+      opts.focus.checkpoint([{id: 'c1', status: 'unmet', reason: 'test still running'}]);
+      pendingShell(a, opts.focus, null); // never finishes (e.g. a watcher)
+    }
+    return {text: 'ok', sources: [], usage: null, focusDecision: decide(a, opts.focus)};
+  };
+  // The user sends a prompt while Focus is waiting on the background run:
+  // the controller queues it and raises focusInputPending (controller.mjs).
+  setTimeout(() => { a.focusInputPending = true; }, 600);
+  const reply = await a.sendFocused('task', {maxRounds: 10, timeoutMs: 60000, turnEnd: false});
+  const elapsed = Date.now() - started;
+  assert.equal(round, 1, 'no new round starts while the leg yields to the user message');
+  assert.equal(reply.focus?.status, 'needs_input', 'the leg yields to the queued message instead of waiting out the time limit');
+  assert.ok(elapsed < 10000, 'the wait ends promptly once the message is queued, not at the 60 s limit: ' + elapsed + 'ms');
+  assert.equal(a.resumeFocus?.focus?.status, 'needs_input', 'the task is stashed so the queued message resumes it');
 });
 
 test('weakness 4: a finished background run does not exempt a round from stalled', async (t) => {

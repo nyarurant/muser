@@ -634,7 +634,7 @@ test('GET /api/changes outside a repo is {repo: false} with 200; its diff form i
   await server.start();
   const res = await call(server, 'GET', '/api/changes', {headers: AUTH});
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), {repo: false});
+  assert.deepEqual(await res.json(), {repo: false, session: []}); // v7: the session list rides even outside a repo
   assert.equal((await call(server, 'GET', '/api/changes?file=anything.txt', {headers: AUTH})).status, 404);
 });
 

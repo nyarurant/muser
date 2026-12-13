@@ -99,17 +99,17 @@ const scrollEx = (width, textLines, lengthLines) => [
 ];
 cases('help', [
   {name: 'help: full listing', e: {type: 'help'}, exceptions: [
-    ...scrollEx(40, [126], [127, 128, 129, 130, 131]),
-    ...scrollEx(80, [70], [71, 72, 73]),
-    ...scrollEx(120, [41, 42, 43, 44, 45, 46, 47, 48, 49, 50], [51, 52]),
+    ...scrollEx(40, [130], [131, 132, 133, 134, 135]),
+    ...scrollEx(80, [72], [73, 74, 75]),
+    ...scrollEx(120, [42, 43, 44, 45, 46, 47, 48, 49, 50, 51], [52, 53]),
   ]},
   {name: 'help: grid boundary widths', e: {type: 'help'}, widths: [55, 56, 57], exceptions: [
-    ...scrollEx(55, [90], [91, 92, 93]),
-    ...scrollEx(56, [89], [90, 91, 92]),
-    ...scrollEx(57, [88], [89, 90, 91]),
+    ...scrollEx(55, [93], [94, 95, 96]),
+    ...scrollEx(56, [92], [93, 94, 95]),
+    ...scrollEx(57, [91], [92, 93, 94]),
   ]},
   {name: 'help: narrow stacked widths', e: {type: 'help'}, widths: [24, 39], exceptions: [
-    ...scrollEx(24, [289], [290, 291, 292, 293, 294, 295, 296]),
-    ...scrollEx(39, [129], [130, 131, 132, 133, 134, 135]),
+    ...scrollEx(24, [299], [300, 301, 302, 303, 304, 305, 306]),
+    ...scrollEx(39, [133], [134, 135, 136, 137, 138, 139]),
   ]},
 ], (e, ctx) => drawHelp(e, ctx));

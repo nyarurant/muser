@@ -169,9 +169,24 @@ class WindowStatus {
       this.schedule();
     };
     this.onProgress = r => { this.progress.push({agent: r?.agent || 'main', message: cut(r?.message, 300), at: new Date().toISOString()}); if (this.progress.length > CAPS.progress) this.progress.shift(); this.schedule(); };
-    this.onTurnEnd = e => { this.lastTurn = {endedAt: new Date().toISOString(), ok: !!e?.ok, ...(e?.aborted ? {aborted: true} : {}), ...(e?.error ? {error: cut(e.error, 300)} : {}), ms: e?.ms ?? null, ...(e?.usage ? {usage: {inputTokens: e.usage.inputTokens, outputTokens: e.usage.outputTokens, ...(e.usage.source ? {source: e.usage.source} : {}), ...(e.usage.formatted ? {formatted: e.usage.formatted} : {}), ...(e.usage.rounds ? {rounds: e.usage.rounds} : {})}} : {})}; this.schedule(); };
+    this.onTurnEnd = e => { this.lastTurn = {endedAt: new Date().toISOString(), ok: !!e?.ok, ...(e?.aborted ? {aborted: true} : {}), ...(e?.error ? {error: cut(e.error, 300)} : {}), ms: e?.ms ?? null, ...(e?.usage ? {usage: {inputTokens: e.usage.inputTokens, outputTokens: e.usage.outputTokens, ...(e.usage.source ? {source: e.usage.source} : {}), ...(Number.isFinite(e.usage.cachedTokens) ? {cachedTokens: e.usage.cachedTokens} : {}), ...(Number.isFinite(e.usage.cacheCreatedTokens) ? {cacheCreatedTokens: e.usage.cacheCreatedTokens} : {}), ...(typeof e.usage.cost === 'number' && Number.isFinite(e.usage.cost) ? {cost: e.usage.cost} : {}), ...(e.usage.costEstimated ? {costEstimated: true} : {}), ...(e.usage.cachedPartial ? {cachedPartial: true} : {}), ...(e.usage.cacheCreatedPartial ? {cacheCreatedPartial: true} : {}), ...(e.usage.costPartial ? {costPartial: true} : {}), ...(e.usage.partial ? {partial: true} : {}), ...(e.usage.formatted ? {formatted: e.usage.formatted} : {}), ...(e.usage.rounds ? {rounds: e.usage.rounds} : {})}} : {})}; this.schedule(); };
     a.on?.('tool-end', this.onTool); a.on?.('progress', this.onProgress); a.on?.('turn-end', this.onTurnEnd);
-    this.unsubscribe = this.ctrl.subscribe(() => this.schedule());
+    // Ignore composer typing / streaming-text updates that never appear in the
+    // status snapshot so keystrokes and token deltas do not trigger 1 Hz sync writes.
+    const statusFields = () => {
+      const s = this.ctrl.get() || {};
+      return [activityOf(s), s.mode, !!s.deviceOk, s.turnStart, s.running?.call, s.approval?.call,
+        s.queue?.length || 0, s.todos, s.focus, s.goal, s.agents, s.shells, s.account];
+    };
+    let prevFields = statusFields();
+    this.unsubscribe = this.ctrl.subscribe(() => {
+      const cur = statusFields();
+      let changed = false;
+      for (let i = 0; i < cur.length; i++) if (cur[i] !== prevFields[i]) { changed = true; break; }
+      if (!changed) return;
+      prevFields = cur;
+      this.schedule();
+    });
     this.write();
     this.heartbeat = setInterval(() => this.write(), HEARTBEAT_MS); this.heartbeat.unref?.();
     this.requestTimer = setInterval(() => this.answerRequests(), 1000); this.requestTimer.unref?.();

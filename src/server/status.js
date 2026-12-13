@@ -18,7 +18,7 @@
 //
 // The row building and formatting are pure (given the gathered server
 // descriptors and `now`) so tests drive them without any server.
-const {t} = require('../i18n');
+const {t, lang} = require('../i18n');
 
 // Strings here come from servers and other windows (conversation titles, todos,
 // progress reports, tool errors, cwds): they are data, not terminal control.
@@ -41,7 +41,9 @@ function activityOf(session, state) {
   // published by gui-server's /api/state. It opens after the turn ended, so busy
   // is false; without it the conversation read as idle while it waited for an
   // answer (fifth c1-1, the server counterpart of window-status.js).
-  if (state && (state.menu || state.reasonFor || state.limitInput || state.question || state.approvalQueue > 0)) return 'input';
+  // A free-text prompt is a separate wait from the selectable picker.
+  // Match window-status.js by presence only; the row needs no prompt text.
+  if (state && (state.menu || state.promptFor || state.reasonFor || state.limitInput || state.question || state.approvalQueue > 0)) return 'input';
   if (session?.busy || state?.busy) return 'working';
   return 'idle';
 }
@@ -126,7 +128,9 @@ function formatStatus(servers, now = Date.now()) {
   for (const srv of servers || []) {
     const rows = buildRows([srv]);
     if (!rows.length) continue;
-    const head = {pid: cleanText(srv.pid), port: cleanText(srv.port), version: cleanText(srv.version), at: srv.startedAt ? new Date(srv.startedAt).toLocaleString() : ''};
+    // Match `muser server status`, including after a language switch.
+    const at = srv.startedAt ? new Date(srv.startedAt).toLocaleString(lang() === 'en' ? 'en-US' : 'ja-JP') : '';
+    const head = {pid: cleanText(srv.pid), port: cleanText(srv.port), version: cleanText(srv.version), at};
     lines.push(srv.kind === 'serve'
       ? t('単独 serve: pid {pid} / port {port} / version {version} / 起動 {at}', head)
       : t('Muser Server: pid {pid} / port {port} / version {version} / 起動 {at}', head));
@@ -162,15 +166,17 @@ async function gatherWindowStatus(deps = {}) {
     if (!live) continue;
     const sessions = Array.isArray(live.sessions) ? live.sessions : [];
     const states = {};
-    // Fetch the snapshots in parallel (c11 #1): serially, N conversations cost
-    // up to N x the 3 s timeout and `muser status` shows nothing at all until
-    // every one has answered — the local windows included.
-    await Promise.all(sessions.map(async s => {
-      try {
-        const r = await request(info, 'GET', '/api/s/' + encodeURIComponent(s.id) + '/state', undefined, 3000);
-        if (r?.status === 200 && r.json) states[s.id] = r.json;
-      } catch { /* the row falls back to the session list alone */ }
-    }));
+    if (deps.withStates !== false) {
+      // Fetch the snapshots in parallel (c11 #1): serially, N conversations cost
+      // up to N x the 3 s timeout and `muser status` shows nothing at all until
+      // every one has answered — the local windows included.
+      await Promise.all(sessions.map(async s => {
+        try {
+          const r = await request(info, 'GET', '/api/s/' + encodeURIComponent(s.id) + '/state', undefined, 3000);
+          if (r?.status === 200 && r.json) states[s.id] = r.json;
+        } catch { /* the row falls back to the session list alone */ }
+      }));
+    }
     servers.push({
       kind,
       pid: live.pid ?? info.pid,
@@ -202,11 +208,15 @@ function focusText(f) {
 // Running exec runs only: a finished run is in `muser exec --status`, not in the open windows.
 function execRuns(deps = {}) {
   const es = deps.execStatus || require('../exec-status');
+  const d = es.dir();
   let names = [];
-  try { names = require('node:fs').readdirSync(es.dir()).filter(n => /^\d{8}-\d{6}-\d+\.json$/.test(n)); } catch { return []; }
+  try { names = require('node:fs').readdirSync(d).filter(n => /^\d{8}-\d{6}-\d+\.json$/.test(n)); } catch { return []; }
+  const readOne = typeof es.readCached === 'function' ? es.readCached : es.read;
+  const pathMod = require('node:path');
   const out = [];
   for (const n of names) {
-    try { const v = es.read(require('node:path').join(es.dir(), n)); if (es.verdict(v, deps) === 'running') out.push({...v, file: require('node:path').join(es.dir(), n)}); } catch {}
+    const file = pathMod.join(d, n);
+    try { const v = readOne(file); if (v && v.state === 'running' && es.verdict(v, deps) === 'running') out.push({...v, file}); } catch {}
   }
   return out.sort((x, y) => String(x.startedAt).localeCompare(String(y.startedAt)));
 }
@@ -244,7 +254,12 @@ function formatWindow(w, now = Date.now()) {
 function formatExec(v, now = Date.now()) {
   const lines = ['  pid ' + v.pid + '  ' + t('作業中') + ' ' + (sinceText(v.startedAt, now) || '') + (v.account ? '  ' + t('アカウント: {label}', {label: cleanText(v.account)}) : '') + '  ' + cleanText(v.cwd)];
   const bits = [];
-  if (v.prompt) bits.push('「' + cleanText(String(v.prompt).split('\n')[0]).slice(0, 60) + '」');
+  if (v.prompt) {
+    const line = cleanText(String(v.prompt).split('\n')[0]);
+    // Keep the 60 UTF-16 unit cap, backing up if a pair straddles it.
+    const limit = 60;
+    bits.push('「' + line.slice(0, line.codePointAt(limit - 1) > 0xffff ? limit - 1 : limit) + '」');
+  }
   bits.push(t('ツール {n} 回', {n: v.tools || 0}));
   if (v.focus?.status) bits.push(t('Focus: {status}', {status: cleanText(v.focus.status)}));
   lines.push('    ' + bits.join(' · '));
@@ -267,8 +282,15 @@ function find(all, id) {
   if (!q) return null;
   const hits = [];
   for (const w of all.windows || []) if (String(w.pid) === q || (w.session?.id && String(w.session.id).toLowerCase().startsWith(q))) hits.push({kind: 'window', item: w});
-  for (const v of all.execs || []) if (String(v.pid) === q || (v.session && String(v.session).toLowerCase().startsWith(q))) hits.push({kind: 'exec', item: v});
-  for (const row of buildRows(all.servers || [])) if (String(row.id).toLowerCase().startsWith(q)) hits.push({kind: 'server', item: row});
+  for (const v of all.execs || []) {
+    const sid = require('../exec-status').sessionIdOf(v);
+    if (String(v.pid) === q || (sid && sid.toLowerCase().startsWith(q))) hits.push({kind: 'exec', item: v});
+  }
+  // A server PID can own several conversations. Return every matching row
+  // once, even if its conversation ID also starts with the PID.
+  for (const row of buildRows(all.servers || [])) {
+    if ((row.pid != null && String(row.pid) === q) || String(row.id).toLowerCase().startsWith(q)) hits.push({kind: 'server', item: row});
+  }
   if (hits.length > 1) return {ambiguous: hits};
   return hits[0] || null;
 }

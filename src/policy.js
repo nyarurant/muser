@@ -449,6 +449,62 @@ function gitConfigRuns(configText) {
   }
   return false;
 }
+// Stat-validated cache for repoGitConfig() when no -C/--git-dir/--work-tree
+// override is passed: avoids spawning 2 blocking `git.exe` processes on every
+// `git status`/`git diff`/`git log` policy check while instantly invalidating on
+// any edit to `.git/config` or `.git/config.worktree` (configs with [include*]
+// directives bypass the cache so external included files are always inspected).
+const GIT_CFG_CACHE_MAX = 64;
+const gitCfgCache = new Map();
+function statStampBig(p) {
+  try { const st = require('node:fs').statSync(p, {bigint: true}); return st.ino + ':' + st.size + ':' + st.mtimeNs + ':' + st.ctimeNs; }
+  catch { return null; }
+}
+function findGitConfigFiles(cwd) {
+  const fs = require('node:fs'), path = require('node:path');
+  let dir = path.resolve(cwd || process.cwd());
+  for (;;) {
+    const dot = path.join(dir, '.git');
+    let st = null;
+    try { st = fs.statSync(dot); } catch {}
+    if (st) {
+      let gitDir = dot;
+      if (st.isFile()) {
+        try {
+          const m = /^gitdir:\s*(.+)$/im.exec(fs.readFileSync(dot, 'utf8'));
+          if (!m) return null;
+          gitDir = path.resolve(dir, m[1].trim());
+        } catch { return null; }
+      } else if (!st.isDirectory()) return null;
+      let commonDir = gitDir;
+      try {
+        const cm = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+        if (cm) commonDir = path.resolve(gitDir, cm);
+      } catch {}
+      return {local: path.join(commonDir, 'config'), worktree: path.join(gitDir, 'config.worktree'), dotFile: st.isFile() ? dot : null};
+    }
+    const up = path.dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+}
+function gitCfgStamp(files) {
+  if (!files) return null;
+  const s1 = statStampBig(files.local);
+  const s2 = statStampBig(files.worktree);
+  const s3 = files.dotFile ? statStampBig(files.dotFile) : '';
+  return s1 + '|' + s2 + '|' + s3;
+}
+function hasIncludeDirective(files) {
+  const fs = require('node:fs');
+  for (const f of [files.local, files.worktree]) {
+    try {
+      const raw = fs.readFileSync(f, 'utf8');
+      if (/^\s*\[\s*include/im.test(raw)) return true;
+    } catch {}
+  }
+  return false;
+}
 function repoGitConfig(command, cwd) {
   // Same -C / --git-dir / --work-tree as the command, so it is the same repository.
   const tokens = screenTokens(command), pre = [];
@@ -458,6 +514,16 @@ function repoGitConfig(command, cwd) {
     if (/^--(git-dir|work-tree|namespace)=/.test(t)) { pre.push(t); continue; }
     if (t.startsWith('-')) continue;
     break;
+  }
+  let cacheKey = null, cfgFiles = null, stamp = null;
+  if (!pre.length && !process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_CONFIG_PARAMETERS && !process.env.GIT_CONFIG_COUNT) {
+    cacheKey = require('node:path').resolve(cwd || process.cwd());
+    cfgFiles = findGitConfigFiles(cacheKey);
+    if (cfgFiles) {
+      stamp = gitCfgStamp(cfgFiles);
+      const hit = gitCfgCache.get(cacheKey);
+      if (hit && hit.stamp === stamp) return hit.out;
+    }
   }
   const {spawnSync} = require('node:child_process');
   const opts = {cwd, encoding: 'utf8', windowsHide: true, timeout: 5000};
@@ -471,6 +537,10 @@ function repoGitConfig(command, cwd) {
   // Its failure (worktree config not enabled, no such file) is not fatal.
   const w = spawnSync('git', [...pre, 'config', '--worktree', '--includes', '--list', '-z'], opts);
   if (!w.error && (w.status === 0 || w.status === 1) && w.stdout) out += (out && !out.endsWith('\0') ? '\0' : '') + w.stdout;
+  if (cacheKey && cfgFiles && stamp && !hasIncludeDirective(cfgFiles)) {
+    if (gitCfgCache.size >= GIT_CFG_CACHE_MAX && !gitCfgCache.has(cacheKey)) gitCfgCache.delete(gitCfgCache.keys().next().value);
+    gitCfgCache.set(cacheKey, {stamp, out});
+  }
   return out;
 }
 
@@ -489,18 +559,30 @@ const SENSITIVE_BASENAMES = (() => {
   return [...names];
 })();
 const SENSITIVE_SAMPLE_PATHS = ['.ssh/id_rsa', '.aws/credentials', '.gnupg/private.key', '.muser/permissions.json', '.muser/mcp.json'];
-function globMatch(pat, str) {
-  const re = new RegExp('^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
-  return re.test(str);
+const GLOB_RE_CACHE = new Map();
+function globRegex(pat) {
+  let re = GLOB_RE_CACHE.get(pat);
+  if (!re) {
+    re = new RegExp('^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
+    if (GLOB_RE_CACHE.size >= 256) GLOB_RE_CACHE.delete(GLOB_RE_CACHE.keys().next().value);
+    GLOB_RE_CACHE.set(pat, re);
+  }
+  return re;
 }
+function globMatch(pat, str) { return globRegex(pat).test(str); }
+const SENSITIVE_SEG_NAMES = [...SENSITIVE_BASENAMES, '.ssh', '.aws', '.gnupg', '.azure', '.muser'];
 function globCouldMatchSensitive(pattern) {
   const pat = String(pattern).replace(/\\/g, '/');
   const segments = pat.split('/').filter(Boolean);
   const basePat = segments[segments.length - 1] || pat;
-  for (const n of SENSITIVE_BASENAMES) if (globMatch(basePat, n)) return true;
-  const segNames = [...SENSITIVE_BASENAMES, '.ssh', '.aws', '.gnupg', '.azure', '.muser'];
-  for (const seg of segments) for (const n of segNames) if (globMatch(seg, n)) return true;
-  for (const sp of SENSITIVE_SAMPLE_PATHS) if (globMatch(pat, sp)) return true;
+  const baseRe = globRegex(basePat);
+  for (const n of SENSITIVE_BASENAMES) if (baseRe.test(n)) return true;
+  for (const seg of segments) {
+    const segRe = globRegex(seg);
+    for (const n of SENSITIVE_SEG_NAMES) if (segRe.test(n)) return true;
+  }
+  const patRe = globRegex(pat);
+  for (const sp of SENSITIVE_SAMPLE_PATHS) if (patRe.test(sp)) return true;
   return false;
 }
 function readsSecrets(command, cwd) {
@@ -606,13 +688,22 @@ function dirContainsSensitive(dir) {
     const d = stack.pop();
     let ents;
     try { ents = fs.readdirSync(d, {withFileTypes: true}); } catch { continue; }
+    // Resolve the directory once instead of calling realpathSync.native on
+    // every regular file inside it; symlinked files still resolve per file.
+    const realD = realPathOf(d);
+    const sameDir = realD === d;
     for (const e of ents) {
       if (++seen > 20000) return false;
       const p = path.join(d, e.name);
+      const isSym = e.isSymbolicLink();
       let isDir = e.isDirectory(), isFile = e.isFile();
-      if (e.isSymbolicLink()) { try { const st = fs.statSync(p); isDir = st.isDirectory(); isFile = st.isFile(); } catch {} }
+      if (isSym) { try { const st = fs.statSync(p); isDir = st.isDirectory(); isFile = st.isFile(); } catch {} }
       if (isDir) { if (e.name !== '.git' && e.name !== 'node_modules') stack.push(p); }
-      else if (isFile && (isSensitivePath(p) || isSensitivePath(realPathOf(p)))) return true;
+      else if (isFile) {
+        if (isSensitivePath(p)) return true;
+        if (isSym) { if (isSensitivePath(realPathOf(p))) return true; }
+        else if (!sameDir && isSensitivePath(path.join(realD, e.name))) return true;
+      }
     }
   }
   return false;
@@ -908,6 +999,10 @@ function mcpArgsReferenceProtected(params) {
     // screen each token that looks like a path on its own.
     for (const tok of s.split(/[\s"'=,;]+/)) {
       if (!tok || !/[\\/.]/.test(tok)) continue;
+      // Skip obvious non-paths (pure numbers, URLs without .muser/.git) before
+      // triggering synchronous realpathSync.native walks per dotted word.
+      if (/^-?\d+(?:\.\d+)+$/.test(tok)) continue;
+      if (/^https?:\/\//i.test(tok) && !/(?:\.muser|\.git)/i.test(tok)) continue;
       const e = tok.replace(/^~(?=[\\/]|$)/, home);
       if (gitInternalPath(tok) || gitInternalPath(e) || muserSettingsPath(e) || isSensitivePath(tok) || isSensitivePath(e)) return true;
       if (tok.replace(/\\/g, '/').split('/').map(x => x.toLowerCase()).includes('.muser')) return true;

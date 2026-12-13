@@ -8,6 +8,8 @@ import path from 'node:path';
 import {createMd, tableRows, tableWidths} from './md.mjs';
 import {sanitizeEmbeds, stripEmbeds, stripControls, partialEmbedTail} from './sanitize.mjs';
 import {memReportLines, writeHeapSnapshot} from './mem-report.mjs';
+import {menuVisible, menuCursor, menuStep, menuNumber, menuFilterKey, withFilter, menuRows, menuMoveRow, menuToggleGroup, menuCurrentRow, initCollapsible, afterFilter} from './menu-filter.mjs';
+import {panelStep, panelFirst, panelPage} from './panel.mjs';
 const require = createRequire(import.meta.url);
 const {MODES, LABELS, alwaysKey, modeFrom} = require('../policy.js');
 const MODE_HELP = {
@@ -23,12 +25,14 @@ const mcpConfig = require('../mcp.js');
 const clip = require('../clipboard.js');
 const mention = require('../mentions.js');
 const usage = require('../usage.js');
+// Commands whose printed lines open as a scrollable panel in a terminal window (Controller#textPanel).
+const TEXT_PANEL_CMDS = new Set(['/worklog', '/debug', '/why', '/parity', '/focus', '/goal', '/agents', '/bg']);
 const transcript = require('../transcript.js');
 const permissions = require('../permissions.js');
 const skills = require('../skills.js');
 const update = require('../update.js');
 const configStore = require('../config.js');
-const {applyAgentLimits, SWITCHES, switchValue, savedValue, setSwitch, envOverride, NUMBERS, numberValue, setNumber, defaultMode, setDefaultMode, QUOTA_FALLBACKS, quotaFallback, setQuotaFallback, FOCUS_LOG_LEVELS, focusLogLevel, setFocusLogLevel} = require('../settings.js');
+const {applyAgentLimits, SWITCHES, switchValue, savedValue, snapshot: settingsSnapshot, setSwitch, envOverride, NUMBERS, numberValue, setNumber, defaultMode, setDefaultMode, QUOTA_FALLBACKS, quotaFallback, setQuotaFallback, FOCUS_LOG_LEVELS, focusLogLevel, setFocusLogLevel} = require('../settings.js');
 const {FocusLog, logFile} = require('../focus-log.js');
 // The 2026-11-07 feature cores (export, proof, lore, crash, parity, the
 // work log's reader) are required inside the command methods that use
@@ -48,6 +52,19 @@ const QUOTA_FALLBACK_HELP = {auto: '追加購入分が残っていればこの�
 const QUOTA_WAIT_MS = 60000;
 // A turn that ended without finishing on its own: failed (not stopped by the user).
 function turnFailed(e) { return !!e && !e.ok && !e.aborted; }
+// The footer's view of a local (openai-kind) provider (/model): its "<provider>の<model>" label
+// and context limit. Null while the window is on Muse — the account and weekly plan show then.
+function providerState(agent) {
+  const p = agent?.local ? agent.provider : null;
+  return p ? {id: p.id, label: require('../providers.js').display(p.label, p.model), limit: p.contextLimit} : null;
+}
+// gui-protocol v7: the demo's fake accounts and local model (Controller's
+// apiAccounts / apiModels in demo mode). Nothing behind them connects anywhere.
+const DEMO_ACCOUNTS = [{id: 'default', label: 'default', percentUsed: 42, muse: 'Sora'}, {id: 'sub', label: 'sub', percentUsed: 7, muse: 'Haru'}];
+const DEMO_LOCAL_MODEL = {key: 'demo-local', provider: {id: 'demo-local', label: 'DemoLocal', model: 'demo-model', baseURL: 'http://127.0.0.1:9/v1', contextLimit: 32768}};
+// The tool commands whose success means this conversation changed a file
+// (gui-protocol v7 C: the snapshot's changesSeq and /changes' session list).
+const SESSION_EDIT_COMMANDS = new Set(['code.edit', 'code.write', 'code.apply_patch']);
 const {c, frames} = require('../tui/term.js');
 const {TOOLS: LOCAL} = require('../tools.js');
 const i18n = require('../i18n.js');
@@ -58,7 +75,7 @@ export const COMMANDS = [
   ['/settings', '設定（エージェント・Focus・ツール上限・承認モード・言語・ベル・更新確認・表示・スキル・MCP）'], ['/goal', '常設ゴールを設定（達成まで自動で続行。/goal で表示、/goal clear で解除）'],
   ['/help', 'コマンドとキー操作（!コマンド・@ファイル も）'], ['/permissions', '承認モード（権限）を選ぶ（/permissions bypass で直接。/mode・/perm でも可）'],
   ['/new', '新しい会話を始める'], ['/clear', '画面を消して新しい会話'], ['/resume', 'このフォルダーの過去の会話を再開'],
-  ['/agent', '並列エージェントに任せる（/agent [explore|plan|review|test] <タスク>）'], ['/agents', '並列エージェントの一覧・結果・停止'], ['/bg', 'バックグラウンドの処理（/bg で一覧・出力、/bg kill bg1 で停止）'], ['/mcp', 'MCP サーバーのオン・オフと取り込み'], ['/image', '画像を添付（パスなしでクリップボードから）'], ['/todos', 'Muse の Todo'], ['/status', '接続とセッションの状態'], ['/init', 'AGENTS.md を Muse に書いてもらう'], ['/skills', 'スキルを管理する（一覧とオン・オフ。使うのは /skill）'], ['/skill', 'スキルを指定して頼む（/skill <名前> <頼みたいこと>。管理は /skills）'], ['/usage', 'Muse の利用状況（週の使用量）と muser の記録'], ['/export', '不具合の調べに使うレポートを開発者に送る（中身を見せてから）'], ['/login', 'muse.ai にログインし直す（Edge の窓が開きます）'], ['/account', 'アカウントの確認と切替・追加（/account <名前> で切替、なしで一覧、/account add で追加）'], ['/lang', '表示言語を切り替える（English / 日本語）'], ['/update', 'muser を最新版に更新する（npm）'], ['/reload', '新しいコードで再起動（会話は引き継ぎ）'], ['/output', 'PC 操作の出力を全文で見る（画面では一部だけ）'], ['/exit', '終了（/quit でも可）'], ['/debug', '判定ログを表示（/debug log、最新20件。/debug mem・/debug heap も）'], ['/worklog', 'この会話の作業ログを表示（最新20件）'],
+  ['/agent', '並列エージェントに任せる（/agent [explore|plan|review|test] <タスク>）'], ['/agents', '並列エージェントの一覧・結果・停止'], ['/bg', 'バックグラウンドの処理（/bg で一覧・出力、/bg kill bg1 で停止）'], ['/mcp', 'MCP サーバーのオン・オフと取り込み'], ['/image', '画像を添付（パスなしでクリップボードから）'], ['/todos', 'Muse の Todo'], ['/status', '接続とセッションの状態'], ['/init', 'AGENTS.md を Muse に書いてもらう'], ['/skills', 'スキルを管理する（一覧とオン・オフ。使うのは /skill）'], ['/skill', 'スキルを指定して頼む（/skill <名前> <頼みたいこと>。管理は /skills）'], ['/usage', 'Muse の利用状況（週の使用量）と muser の記録'], ['/export', '不具合の調べに使うレポートを開発者に送る（中身を見せてから）'], ['/login', 'muse.ai にログインし直す（Edge の窓が開きます）'], ['/account', 'アカウントの確認と切替・追加（/account <名前> で切替、なしで一覧、/account add で追加）'], ['/model', 'モデルの確認と切替（/model <名前> で切替、なしで一覧。Muse か自前のモデル）'], ['/lang', '表示言語を切り替える（English / 日本語）'], ['/update', 'muser を最新版に更新する（npm）'], ['/reload', '新しいコードで再起動（会話は引き継ぎ）'], ['/output', 'PC 操作の出力を全文で見る（画面では一部だけ）'], ['/exit', '終了（/quit でも可）'], ['/debug', '判定ログを表示（/debug log、最新20件。/debug mem・/debug heap も）'], ['/worklog', 'この会話の作業ログを表示（最新20件）'],
   ['/proof', '裏取り（直前の返事を作業ログと突き合わせ。反証テストつき。/proof <ターン>・--yes）'],
   ['/lore', 'コードの言い伝えを見る（why・傷跡・墓標・仮説付箋）'], ['/why', 'その行がなぜ変わったか（/why <ファイル>:<行>）'],
   ['/hunt', 'バグ狩り（/hunt [範囲] で監査、/hunt fix High で修正、/hunt status で進み具合）'],
@@ -214,6 +231,7 @@ function readHistoryDisk() {
 // 10 s is a crash leftover and is broken. When no lock can be had within a
 // second the save still goes ahead unlocked (the old behaviour) rather than
 // losing the entry outright.
+const HIST_WAIT_CELL = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
 function acquireHistoryLock() {
   const lock = HISTORY_FILE + '.lock';
   try { fs.mkdirSync(path.dirname(HISTORY_FILE), {recursive: true}); } catch { return null; }
@@ -226,7 +244,7 @@ function acquireHistoryLock() {
       if (!e || e.code !== 'EEXIST') return null;
       try { if (Date.now() - fs.statSync(lock).mtimeMs > 10000) { fs.unlinkSync(lock); continue; } } catch { continue; }
       if (Date.now() >= deadline) return null;
-      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); } catch { return null; }
+      try { if (HIST_WAIT_CELL) Atomics.wait(HIST_WAIT_CELL, 0, 0, 10); else return null; } catch { return null; }
     }
   }
 }
@@ -253,14 +271,52 @@ function saveHistory(history) {
 // Editing steps by grapheme cluster, not code point (recovery scan): one
 // Backspace at the end of 👨‍👩‍👧 used to leave a dangling ZWJ, and the caret could
 // sit inside a cluster. Falls back to code points where Intl.Segmenter is absent.
+// Fast O(1) paths for plain ASCII / bounded tail window avoid O(pos) full-buffer
+// segmentation on every Backspace / Left / Right / Delete in multi-KB drafts.
 const graphemeSegmenter = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, {granularity: 'grapheme'}) : null;
-function lastClusterLen(s) { if (!graphemeSegmenter) return [...s].pop()?.length || 0; let n = 0; for (const g of graphemeSegmenter.segment(s)) n = g.segment.length; return n; }
-function firstClusterLen(s) { if (!graphemeSegmenter) return [...s][0]?.length || 0; for (const g of graphemeSegmenter.segment(s)) return g.segment.length; return 0; }
+const isSimpleAscii = u => u >= 0x20 && u <= 0x7e;
+function lastClusterLenAt(text, pos) {
+  if (pos <= 0) return 0;
+  const u = text.charCodeAt(pos - 1);
+  if (isSimpleAscii(u) && (pos === 1 || isSimpleAscii(text.charCodeAt(pos - 2)) || text.charCodeAt(pos - 2) === 10)) return 1;
+  if (u === 10 && (pos === 1 || text.charCodeAt(pos - 2) !== 13)) return 1;
+  // Walk back up to 64 code units to a safe plain ASCII / newline boundary before segmenting.
+  let from = Math.max(0, pos - 64);
+  if (from > 0) {
+    while (from > 0 && !isSimpleAscii(text.charCodeAt(from)) && text.charCodeAt(from) !== 10) from--;
+  }
+  const slice = text.slice(from, pos);
+  if (!graphemeSegmenter) return [...slice].pop()?.length || 0;
+  let n = 0; for (const g of graphemeSegmenter.segment(slice)) n = g.segment.length;
+  return n;
+}
+function firstClusterLenAt(text, pos) {
+  if (pos >= text.length) return 0;
+  const u = text.charCodeAt(pos);
+  if (isSimpleAscii(u) && (pos + 1 >= text.length || isSimpleAscii(text.charCodeAt(pos + 1)) || text.charCodeAt(pos + 1) === 10)) return 1;
+  if (u === 10) return 1;
+  let to = Math.min(text.length, pos + 64);
+  if (to < text.length) {
+    while (to < text.length && !isSimpleAscii(text.charCodeAt(to)) && text.charCodeAt(to) !== 10) to++;
+  }
+  const slice = text.slice(pos, to);
+  if (!graphemeSegmenter) return [...slice][0]?.length || 0;
+  for (const g of graphemeSegmenter.segment(slice)) return g.segment.length;
+  return 0;
+}
+function lastClusterLen(s) { return lastClusterLenAt(s, s.length); }
+function firstClusterLen(s) { return firstClusterLenAt(s, 0); }
+// lastIndexOf clamps a negative position to zero, so searching before
+// an empty first line would find its own newline and jump to line two.
+function lineStartAt(text, pos) { return pos > 0 ? text.lastIndexOf('\n', pos - 1) + 1 : 0; }
 // Column math for vertical movement, in the same grapheme units (fifth f4-1):
 // a column counted in clusters, and the UTF-16 offset that many clusters into
 // a line (clamped to the line's end). Falls back to code points, like above.
 function clusterCount(s) { if (!graphemeSegmenter) return [...s].length; let n = 0; for (const g of graphemeSegmenter.segment(s)) n++; return n; }
 function offsetAtClusterCol(s, col) { if (!graphemeSegmenter) return [...s].slice(0, col).join('').length; let n = 0, off = 0; for (const g of graphemeSegmenter.segment(s)) { if (n >= col) break; off += g.segment.length; n++; } return off; }
+
+// Account-step failures with a named way out (Controller.accountFailure).
+const ACCOUNT_FIXABLE = new Set(['sdk-token-limit', 'desktop-token-unverified', 'store-unreadable', 'sdk-issue-unknown']);
 
 export class Controller {
   constructor({agent, museName, version, onExit, onReload, outputsDir, outputsMaxChars}) {
@@ -278,11 +334,16 @@ export class Controller {
     this.listeners = new Set();
     this.s = {
       entries: [{id: nextId++, type: 'banner'}],
-      stream: null, running: null, busy: false, turnStart: 0, status: '', activity: '', museRunning: '',
-      approval: null, reasonFor: null, promptFor: null, question: null, addFlow: null, todos: [], flash: '', deviceOk: !!agent.device?.connected,
-      account: agent.accountLabel ? {id: agent.accountId, label: agent.accountLabel} : null, accountReserved: null, goal: agent.standingGoal?.() || null,
+      stream: null, running: null, busy: false, turnStart: 0, status: '', activity: '', museRunning: '', thinkTail: '', thinkHead: false,
+      approval: null, reasonFor: null, promptFor: null, question: null, addFlow: null, todos: [], flash: '', deviceOk: !!agent.device?.connected || !!agent.local,
+      account: agent.accountLabel ? {id: agent.accountId, label: agent.accountLabel} : null, accountReserved: null, provider: providerState(agent), context: null, goal: agent.standingGoal?.() || null,
       text: '', pos: 0, mode: agent.mode, clearCount: 0, attachments: [], agents: [], shells: [], queue: [],
+      panel: null,
     };
+    // Whether a slash command may answer with a panel (src/ui/panel.mjs): a terminal window
+    // draws them; the GUI and the phone do not, so their /send says panels: false and gets the
+    // lines in the chat as before.
+    this._panelsOk = true;
     // exitArmed is per-key (recovery scan): ctrl+c arming must not make one ctrl+d an exit.
     this.history = loadHistory(); this.hIndex = -1; this.draft = ''; this.histEdits = {}; this.exitArmed = {key: null, at: 0}; this.queue = []; this.tabState = null; this.md = null; this.atPick = {key: null, idx: 0}; this.slashPick = {key: null, idx: 0}; this.dollarPick = {key: null, idx: 0}; this.dollarDismissed = null; this._skillCache = null;
     this.accountSwitchReservation = null; this.quotaWarnedFor = new Map(); this.quotaKeep = new Map(); this.quotaWaitMs = QUOTA_WAIT_MS; this.quotaTimer = null; this.lastTurnEnd = null; this.questionShownFor = '';
@@ -290,7 +351,7 @@ export class Controller {
     // Started from the home folder or a drive root, every search without a path walks all of it.
     const cwd = path.resolve(agent.cwd || '.');
     if (cwd.toLowerCase() === path.resolve(os.homedir()).toLowerCase() || cwd === path.parse(cwd).root) {
-      this.note([t('作業フォルダーが {cwd} です。検索が広くなるので、作業するフォルダーで起動するか muser --cd <フォルダー> を使ってください。', {cwd})]);
+      this.note([t('作業フォルダーが {cwd} です。検索が広くなるので、作業するフォルダーを選んで始めてください。', {cwd})]);
     }
   }
   // ---- store ----
@@ -325,7 +386,7 @@ export class Controller {
   wire() {
     const a = this.agent;
     a.approver = call => this.ask(call);
-    a.on('device', d => this.set({deviceOk: !!d.connected}));
+    a.on('device', d => this.set({deviceOk: !!d.connected || !!a.local}));
     // Wave 13: another window's mode change, picked up by the agent's next
     // judgment (refreshPermissions), reaches the footer too.
     a.on('permissions', ({mode}) => { if (mode && mode !== this.s.mode) this.set({mode}); });
@@ -362,6 +423,35 @@ export class Controller {
     a.on('focus', focus => this.set({focus}));
     a.on('goal', e => { this.set({goal: e.goal || null}); if (e.achieved) this.note(t('ゴールを達成しました: {goal}', {goal: e.achieved})); else if (e.capped) this.note(t('Goal の自動続行が上限（{max} leg）に達したので止まります。続きはメッセージを送ると再開します。', {max: require('../agent.js').GOAL_MAX_LEGS})); });
     a.on('message-done', e => this.endMessage(e.id));
+    // An engine's / a local model's thinking: written out as it streams — each finished line goes
+    // into the scrollback as a 'thinking-part' entry (the first one carries the '✻ 考えたこと' head),
+    // the unfinished line is shown whole above the working line (thinkTail, fs/draw/live/thinking-tail.mjs;
+    // it was the last 80 characters on the working line, which made a model that thinks in long
+    // paragraphs unreadable while it streamed). At the end one 'thinking' entry still follows,
+    // marked streamed when parts were shown (the TUI then draws only a gap; a GUI that does not know
+    // 'thinking-part' keeps showing it folded as before). The whole text goes to /output and ctrl+o.
+    a.on('thinking', e => {
+      const text = String(e.text || '');
+      const th = this._think?.id === e.id ? this._think : (this._think = {id: e.id, shown: 0, first: true});
+      const upto = e.done ? text.length : text.lastIndexOf('\n') + 1;
+      if (upto > th.shown) {
+        const chunk = stripEmbeds(text.slice(th.shown, upto)).replace(/\s+$/, '');
+        th.shown = upto;
+        if (chunk.trim()) {
+          if (th.first) this.flushStream();
+          this.push({type: 'thinking-part', text: chunk, first: th.first});
+          th.first = false;
+        }
+      }
+      if (!e.done) { this.set({thinkTail: stripEmbeds(text.slice(th.shown)).trim(), thinkHead: th.first}); return; }
+      this._think = null;
+      this.set({thinkTail: '', thinkHead: false});
+      this.flushStream();
+      const clean = stripEmbeds(text).trim();
+      if (!clean) return;
+      this.keepOutput({id: e.id, command: 'thinking', summary: t('考えたこと')}, clean);
+      this.push({type: 'thinking', text: clean, ...(th.first ? {} : {streamed: true})});
+    });
     a.on('status', status => this.set({status}));
     // Muse's own side: its status on the spinner, and each of its tool calls (searches etc.) once in
     // scrollback. Calls that finish while a reply streams wait for it, so the reply is not split.
@@ -378,12 +468,23 @@ export class Controller {
       // stripping broke this; the collapsed frame is what gets sanitised for display instead).
       const lines = ((r.rest || '') + String(chunk ?? '')).split('\n'), last = lines.pop();
       const rest = last.slice(last.replace(/\r+$/, '').lastIndexOf('\r') + 1); // only the latest frame is kept
-      this.set({running: {...r, rest, now: stripEmbeds(frames(rest)), tail: [...r.tail, ...lines.map(l => stripEmbeds(frames(l))).filter(l => l.trim())].slice(-5)}});
+      // Slice to at most 5 non-empty lines from the tail BEFORE running frames/stripEmbeds
+      // so noisy build/test chunks do not sanitize hundreds of discarded lines.
+      const added = [];
+      for (let i = lines.length - 1; i >= 0 && added.length < 5; i--) {
+        if (!lines[i].trim()) continue;
+        const clean = stripEmbeds(frames(lines[i]));
+        if (clean.trim()) added.push(clean);
+      }
+      added.reverse();
+      const tail = added.length >= 5 ? added : [...r.tail, ...added].slice(-5);
+      this.set({running: {...r, rest, now: stripEmbeds(frames(rest)), tail}});
     });
     // The full output stays here (the last 30), not in scrollback entries; the screen shows a tail.
     a.on('tool-end', ({output, ...call}) => {
       this.set({running: null});
       mention.invalidate?.(this.agent.cwd); // the call may have created / changed files: @ completion refreshes
+      this.noteSessionChange(call); // v7: this conversation's own changed-files list (see noteSessionChange)
       // Edit calls carry their diff in view, not in output: without it the rows the screen cut
       // (Diff shows at most 30) were nowhere in the /output entry either.
       let full = String(output || '');
@@ -429,6 +530,8 @@ export class Controller {
     // #167: sawText is per-turn state. Resetting it only in submit() left auto-continued
     // legs and turns driven from other surfaces judged by the PREVIOUS turn's flag, so a
     // reply that never streamed was never shown by the turn-end safety net either.
+    // A turn Muse started by itself (agent.js startAmbient): say so, and work as in any turn.
+    a.on('ambient-start', () => { this.note(t('Muse が自分から作業を始めました（この PC は読み取りだけ使えます）')); this.set({busy: true}); });
     a.on('turn-start', () => { this.sawText = false; this.resumeEpoch = (this.resumeEpoch || 0) + 1; this.planAtTurn = this.s.plan?.percentUsed ?? null; this.doneStreams?.clear(); });
     // An account switch (automatic failover or /account): the plan on screen belonged to the
     // old account, and the new account's Muse may carry another name.
@@ -456,12 +559,8 @@ export class Controller {
       // queued), a selectable question, a numeric limit input and a
       // composer prompt. Left open across the switch, the old approval
       // could still be allowed on the new account's screen. Expire them
-      // on the deny / cancel side, like a timeout does.
-      for (const req of [this.s.approval, this.s.reasonFor, ...(this.pending || [])]) if (req && !req.done) { try { req.resolve({allow: false, expired: true}); } catch {} }
-      this.pending = [];
-      if (this.s.reasonFor) this.restoreDraft();
-      if (this.s.promptFor) this.cancelPrompt();
-      if (this.s.approval || this.s.reasonFor || this.s.question || this.s.limitInput) this.set({approval: null, reasonFor: null, question: null, limitInput: null});
+      // on the deny / cancel side, like a timeout does (expirePendingAnswers).
+      this.expirePendingAnswers();
       // Wave 16 (4): attachments composed for the old account's chat are
       // cleared too — left in place, the next send silently carried them
       // into the new account's chat.
@@ -493,6 +592,32 @@ export class Controller {
       if (!this.drainQueueOnce() && this.bangPending) this.sendBangNotes();
       if (this.queue.length && (this.accountSwitching || a._switching)) setTimeout(() => { if (!this.drainQueueOnce() && this.bangPending) this.sendBangNotes(); }, 0);
     });
+    // /model moved this window to another provider (src/agent.js useProvider): a new chat, like
+    // an account switch. What belonged to the chat just left goes with it, and the footer swaps
+    // the account and weekly plan for the model and its context use (or back).
+    a.on('provider', ev => {
+      // Between engines the conversation stays (ev.kept): its background notes, answers and todos
+      // stay with it.
+      if (!ev.kept) {
+        const pendingShell = this.shellNotes || [];
+        if (pendingShell.length) this.note(t('前の会話のバックグラウンド処理の完了通知は、新しい会話には送りませんでした'));
+        this.shellNotes = []; this.shellPending = false;
+      }
+      this.clearAccountReservation();
+      clearTimeout(this.quotaTimer); this.quotaTimer = null;
+      if (this.s.menu?.quotaChoice) this.set({menu: null});
+      // W2F-1, as on an account switch: the pending answers belong to the
+      // conversation being left — expire them on the deny / cancel side.
+      if (!ev.kept) this.expirePendingAnswers();
+      // The dot follows the Muse device link, which a local model does not use (it is down on purpose).
+      this.set({provider: providerState(a), context: null, plan: null, ...(ev.kept ? {} : {attachments: [], todos: []}), deviceOk: ev.provider ? true : !!a.device?.connected});
+      if (!ev.kept) a.ctx.todos = [];
+      const label = ev.provider ? require('../providers.js').display(ev.provider.label, ev.provider.model) : require('../providers.js').display('Muse', a.accountLabel || require('../accounts.js').get(a.effectiveAccountId())?.label || a.effectiveAccountId());
+      this.note(ev.kept && ev.summarizing ? t('モデルを {label} に切り替えました。会話はそのまま続きます。{source} にここまでを要約させています（次に送るときに {label} に渡します）。', {label, source: ev.summarizing})
+        : ev.kept ? t('モデルを {label} に切り替えました。会話はそのまま続きます（ここまでのやり取りは、次に送るときに {label} に渡します）。', {label}) : t('モデルを {label} に切り替えました。新しい会話から始まります。', {label}));
+      if (!ev.provider) this.refreshPlan();
+    });
+    a.on('context', c => this.set({context: c}));
     // A background shell that ends starts the work again on its own (see onShellFinished).
     a.shells?.on?.('finished', s => this.onShellFinished(s));
     // A message sent mid-turn reached Muse inside a tool result: it leaves the queue, so the
@@ -528,7 +653,8 @@ export class Controller {
     });
     a.on('turn-end', e => {
       this.lastTurnEnd = e; // an automatic handover resumes a turn that failed (askQuotaChoice)
-      this.set({activity: '', museRunning: '', spinnerWord: null});
+      this._think = null;
+      this.set({activity: '', museRunning: '', spinnerWord: null, thinkTail: '', thinkHead: false});
       this.flushStream();
       // Safety net: if no text streamed this turn, show the final reply that the turn ended with.
       if (e.ok && !this.sawText && e.text?.trim()) {
@@ -641,18 +767,22 @@ export class Controller {
     // (the hold-back limit lives in sanitize.mjs, audit #181).
     const held = partialEmbedTail(text);
     // #173: re-sanitizing the CUMULATIVE text on every delta is O(n²) over a reply.
-    // Fast path: a plain append (no '[', no control characters, the previous text not
+    // Fast path: a plain append (no '[[', no control characters, the previous text not
     // ending inside a token / bare-token line) sanitizes to previous-clean + delta, by
     // construction a prefix extension — so the revision check below cannot fire either.
-    const prevTail = st.raw ? st.raw.split('\n').pop() : '';
+    const prevNl = st.raw ? st.raw.lastIndexOf('\n') : -1;
+    const prevTail = st.raw ? (prevNl >= 0 ? st.raw.slice(prevNl + 1) : st.raw) : '';
     const delta = st.raw != null && st.clean != null && text.startsWith(st.raw) ? text.slice(st.raw.length) : null;
     // deep c1 #12: the tail checks only cover the line the delta CONTINUES. A
     // bare-token line that starts inside the delta itself is one sanitizeEmbeds
     // would replace, so the fast path must not take it either. The first delta
     // line is checked joined with prevTail, which is the line it completes.
     const bareInDelta = delta !== null && delta.split('\n').some((l, i) => /^\s*(?:(?:widget|letter)-[0-9a-fA-F-]{8,}|embed_token\b)/.test(i === 0 ? prevTail + l : l));
-    const fast = delta !== null && !held && !bareInDelta && !/[\[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(delta) && !partialEmbedTail(st.raw, 1000000) && !/(?:widget|letter)-[0-9a-fA-F-]{8,}$/.test(prevTail) && !prevTail.includes('embed_token');
+    const hasDoubleBracket = delta !== null && (delta.includes('[[') || (prevTail.endsWith('[') && delta.startsWith('[')));
+    const prevOpenEmbed = st.openEmbed !== undefined ? st.openEmbed : !!partialEmbedTail(st.raw, 1000000);
+    const fast = delta !== null && !held && !bareInDelta && !hasDoubleBracket && !/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/.test(delta) && !prevOpenEmbed && !/(?:widget|letter)-[0-9a-fA-F-]{8,}$/.test(prevTail) && !prevTail.includes('embed_token');
     const clean = fast ? st.clean + delta : sanitizeEmbeds(held ? text.slice(0, text.length - held.length) : text);
+    const openEmbed = fast ? false : (!!held || !!partialEmbedTail(text, 5000));
     // Revision check: the new text must extend exactly the prefix already emitted to scrollback.
     // (The old check compared the text against its own slice, so it could never fire.) Scrollback
     // is append-only (<Static>), so a rewrite cannot be edited in place: mark it and re-emit the
@@ -675,21 +805,24 @@ export class Controller {
       if (rows.length) { this.push({type: 'md', rows, src: srcHeld, first: !started}); srcHeld = ''; started = true; }
       done += nl + 1;
     }
-    this.set({stream: {id, done, started, partial: clean.slice(done), emitted: clean.slice(0, done), raw: text, clean, table: [...this.md.pending], srcHeld}});
+    this.set({stream: {id, done, started, partial: clean.slice(done), emitted: clean.slice(0, done), raw: text, clean, openEmbed, table: [...this.md.pending], srcHeld}});
   }
   // Preview of the unfinished line; must not move the fence state of the real render.
   previewRow() {
-    const st = this.s.stream; if (!st?.partial && !st?.table?.length) return null;
+    const st = this.s.stream; if (!st?.partial && !st?.table?.length) { this._pvCache = null; return null; }
     // deep Part B R4-9: a stream state set without onText (a snapshot, a future
     // producer) has no md yet; remote-controller guards this, the original did not.
     this.md ||= createMd();
+    const cols = process.stdout.columns || 100, rows = process.stdout.rows || 30, fence = this.md.fence;
+    const pc = this._pvCache;
+    if (pc && pc.st === st && pc.cols === cols && pc.rows === rows && pc.fence === fence) return pc.res;
     // Only the tail of an unfinished line that would not fit the screen: a 60,000-character line
     // (minified JSON) streamed as thousands of rows redrawn on every delta. Cut before Markdown
     // styling, so no escape sequence is split. The whole line is kept once it ends.
-    const room = (process.stdout.columns || 100) * Math.max(3, (process.stdout.rows || 30) - 16);
+    const room = cols * Math.max(3, rows - 16);
     const shown = st.partial.length > room ? '…' + st.partial.slice(-room) : st.partial;
     // The unfinished next row of a held table shows once it is whole (in the table, aligned).
-    const fence = this.md.fence, row = shown && !(st.table?.length && /^\s*\|/.test(shown)) ? this.md.row(shown) : null; this.md.fence = fence;
+    const row = shown && !(st.table?.length && /^\s*\|/.test(shown)) ? this.md.row(shown) : null; this.md.fence = fence;
     // Wave 13: the preview keeps the column widths it first showed for this
     // table. tableRows() alone re-sets the whole table from the lines present,
     // so a wider row arriving later moved every border in the rows already on
@@ -700,18 +833,31 @@ export class Controller {
     let table = [];
     if (st.table?.length) {
       const fz = this._pvTable;
-      if (!fz || fz.id !== st.id || fz.head !== st.table[0] || st.table.length < fz.len) this._pvTable = {id: st.id, head: st.table[0], len: st.table.length, widths: tableWidths(st.table)};
-      else fz.len = st.table.length;
-      table = tableRows(st.table, this._pvTable.widths);
+      const lastLine = st.table[st.table.length - 1];
+      if (!fz || fz.id !== st.id || fz.head !== st.table[0] || st.table.length < fz.len) {
+        const widths = tableWidths(st.table);
+        table = tableRows(st.table, widths);
+        this._pvTable = {id: st.id, head: st.table[0], len: st.table.length, lastLine, widths, rows: table};
+      } else if (fz.len === st.table.length && fz.lastLine === lastLine && fz.rows) {
+        table = fz.rows;
+      } else {
+        fz.len = st.table.length;
+        fz.lastLine = lastLine;
+        table = tableRows(st.table, fz.widths);
+        fz.rows = table;
+      }
     } else this._pvTable = null;
-    return {row, first: !st.started, table};
+    const res = {row, first: !st.started, table};
+    this._pvCache = {st, cols, rows, fence, res};
+    return res;
   }
   flushStream() { if (this.s.stream) this.endMessage(this.s.stream.id); }
   endMessage(id) {
     const st = this.s.stream; if (!st || st.id !== id) return;
     // Flush from the raw text so a fragment held back mid-token resolves here (sanitize turns an
     // unfinished trailing token into the placeholder instead of leaking `[[hatch_...`).
-    const tail = st.raw != null ? sanitizeEmbeds(st.raw).slice(st.done) : st.partial;
+    const sanitized = st.raw != null ? sanitizeEmbeds(st.raw) : null;
+    const tail = sanitized != null ? sanitized.slice(st.done) : st.partial;
     const rows = [...(tail ? this.md.feed(tail.split('\n')) : []), ...this.md.flush()];
     const src = [st.srcHeld, tail].filter(x => x).join('\n');
     // A whitespace-only tail (a resumed message whose late update only added
@@ -721,7 +867,7 @@ export class Controller {
     // same id resumes instead of re-printing (see onText).
     if (typeof st.raw === 'string') {
       this.doneStreams ??= new Map();
-      this.doneStreams.set(id, {raw: st.raw, clean: sanitizeEmbeds(st.raw)});
+      this.doneStreams.set(id, {raw: st.raw, clean: sanitized});
       while (this.doneStreams.size > 50) this.doneStreams.delete(this.doneStreams.keys().next().value);
     }
     this.push({type: 'gap'});
@@ -787,6 +933,18 @@ export class Controller {
     if (why === 'stopped') this.note(t('承認待ちだった {what} は取りやめました。', {what}));
     else this.note(t('{what} は行いませんでした（承認が間に合いませんでした）。', {what}));
     if (!this.s.approval && !this.s.reasonFor) this.nextApproval();
+  }
+  // W2F-1, shared by the 'account' and 'provider' handlers: every pending answer of
+  // the conversation being left — an approval (shown, in its decline-reason stage,
+  // or queued), a selectable question, a numeric limit input and a composer prompt —
+  // is expired on the deny / cancel side, like a timeout does, so none of them can
+  // still be answered on the new conversation's screen.
+  expirePendingAnswers() {
+    for (const req of [this.s.approval, this.s.reasonFor, ...(this.pending || [])]) if (req && !req.done) { try { req.resolve({allow: false, expired: true}); } catch {} }
+    this.pending = [];
+    if (this.s.reasonFor) this.restoreDraft();
+    if (this.s.promptFor) this.cancelPrompt();
+    if (this.s.approval || this.s.reasonFor || this.s.question || this.s.limitInput) this.set({approval: null, reasonFor: null, question: null, limitInput: null});
   }
   // Declining with a reason borrows the input; what the user was typing comes back after.
   restoreDraft() { const d = this.reasonDraft; this.reasonDraft = null; if (d) this.setText(d.text, d.pos); }
@@ -861,11 +1019,19 @@ export class Controller {
     const old = this.s.menu;
     this.menuBuf = ''; clearTimeout(this.menuTimer);
     if (old && old !== menu) { try { old.cancel?.(); } catch {} }
-    this.set({menu: {index: 0, ...menu}});
+    // A filterable menu that a pick reopens at once (/settings after a switch flips) keeps
+    // the filter it was picked from, so the list does not jump back to all of it.
+    const memo = this._menuFilterMemo; this._menuFilterMemo = null;
+    let next = {index: 0, ...menu};
+    const fresh = memo && memo.title === menu.title && Date.now() - memo.at < 3000;
+    // Collapsible groups (/settings): closed when it opens, or as they were when a pick reopens it.
+    next = initCollapsible(next, fresh ? memo : null);
+    if (menu.filterable && fresh && memo.filter) next = withFilter(next, memo.filter);
+    this.set({menu: next});
   }
   // /settings: every setting in one place, each with its current value. The on/off ones switch here
   // and are saved in ~/.muser/config.json; the rest open their own menus (/lang, /mode, /skills, /mcp).
-  settingsMenu(index = 0) {
+  settingsMenu(index) {
     const a = this.agent, demo = a.client?.status === 'demo';
     // Wave 14: a broken config.json (read as the defaults, or already moved aside by a
     // save) is said once, here where the defaults are on show — not silently.
@@ -873,55 +1039,70 @@ export class Controller {
     const count = n => n === 0 ? t('無制限') : String(n);
     const limits = a.agentLimits || {concurrent: 4, perTurn: 0};
     const onOff = v => v ? t('オン') : t('オフ');
-    // A switch that an environment variable decides says so: changing it here would not show.
-    const sw = (name, value = switchValue(name)) => onOff(value) + (envOverride(name) ? '  ' + t('（環境変数 {name} が優先・保存した値は{saved}）', {name: envOverride(name), saved: onOff(savedValue(name))}) : '');
+    // 2026-12-12 (asked for: the descriptions were hard to follow, the rows hard to find): the
+    // value column carries the value only; what a setting does, that an environment variable
+    // decides it, and that it takes effect at the next start go in its help line, shown under
+    // the list for the row under the cursor. Each row is also found by typing (filterable),
+    // in either language (keys).
+    const envMark = name => envOverride(name) ? '  ' + t('（環境変数）') : '';
+    const sw = (name, value = switchValue(name)) => onOff(value) + envMark(name);
+    const num = (name, show = String) => show(numberValue(name)) + envMark(name);
+    const envNote = (name, saved) => envOverride(name) ? ' ' + (saved !== undefined ? t('環境変数 {name} が優先されています（保存した値は{saved}）。', {name: envOverride(name), saved}) : t('環境変数 {name} が優先されています。', {name: envOverride(name)})) : '';
+    const swHelp = (name, text) => text + envNote(name, onOff(savedValue(name)));
+    const numHelp = (name, text) => text + envNote(name);
+    const atStart = ' ' + t('次に起動したときから効きます。');
+    const enMap = (() => { try { return require('../i18n/en.js'); } catch { return {}; } })();
+    // Search words: the label in both languages and the setting's own key (footerClock → "footer clock").
+    const keysOf = (ja, value) => [ja, enMap[ja] || '', String(value).replace(/([a-z])([A-Z])/g, '$1 $2')].join(' ');
     const enabledSkills = (() => { try { return skills.load(a.cwd).filter(x => x.enabled).length; } catch { return 0; } })();
     const mcpOn = (() => { try { return Object.values(mcpConfig.load().mcpServers || {}).filter(x => x.enabled).length; } catch { return 0; } })();
-    const num = (name, show = String) => show(numberValue(name)) + (envOverride(name) ? '  ' + t('（環境変数 {name} が優先）', {name: envOverride(name)}) : '');
-    const nextStart = name => sw(name) + '  ' + t('（次回起動から）');
     // The rows are grouped by genre; the menu shows a header where the group
     // changes (src/ui/view.mjs). Grouping is display only: each row keeps its
     // value, and picking / numbering work exactly as before.
     const G = {work: t('作業の進め方'), limits: t('上限と使用量'), approvals: t('承認'), display: t('表示'), notify: t('通知と更新'), link: t('連携')};
+    const row = (value, group, ja, desc, help) => ({value, group, label: t(ja), desc, help, keys: keysOf(ja, value)});
+    const updateHelp = swHelp('updateCheck', t('起動したときに新しい版があるか確かめます。')) + atStart + (switchValue('updateCheck') && update.devCheckout() ? ' ' + t('開発用のチェックアウトなので確認しません。') : '');
     const options = [
-      {value: 'agents', group: G.work, label: t('エージェント上限'), desc: t('同時 {concurrent} ／ タスク合計 {perTurn}', {concurrent: count(limits.concurrent), perTurn: count(limits.perTurn)})},
-      {value: 'focus', group: G.work, label: t('Focus（完了条件の自動管理）'), desc: onOff(savedValue('focus')) + '  ' + t('（保存した値です。選ぶと保存も切り替わります。/focus はこの窓だけの切替です）')},
-      {value: 'focusRounds', group: G.work, label: t('Focus の自動続行の回数'), desc: num('focusRounds')},
-      {value: 'focusMinutes', group: G.work, label: t('Focus の自動続行の時間'), desc: num('focusMinutes', n => t('{n} 分', {n}))},
-      {value: 'focusLogLevel', group: G.work, label: t('Focus の判定ログ'), desc: t(FOCUS_LOG_LEVEL_LABELS[focusLogLevel()])},
-      {value: 'worklog', group: G.work, label: t('作業ログを残す'), desc: sw('worklog')},
-      {value: 'worklogDays', group: G.work, label: t('作業ログの保持日数'), desc: num('worklogDays', n => t('{n} 日', {n}))},
-      {value: 'expectMode', group: G.work, label: t('想定外ストップ'), desc: t(EXPECT_MODE_LABELS[expectMode()])},
-      {value: 'lore', group: G.work, label: t('コードの言い伝え（lore）'), desc: sw('lore')},
-      {value: 'bangAutoSend', group: G.work, label: t('! の結果を Muse に送る'), desc: sw('bangAutoSend')},
-      {value: 'bgAutoResume', group: G.work, label: t('バックグラウンド完了で自動再開'), desc: sw('bgAutoResume')},
-      {value: 'maxToolCallsPerTurn', group: G.limits, label: t('1ターンのツール呼び出し上限'), desc: num('maxToolCallsPerTurn', n => t('{n} 回', {n}))},
-      {value: 'maxNodeSlots', group: G.limits, label: t('端末枠の上限'), desc: num('maxNodeSlots', n => t('{n} 個', {n}))},
-      {value: 'dailyTurnLimit', group: G.limits, label: t('1日のターン数の警告'), desc: num('dailyTurnLimit', n => n ? t('{n} ターン', {n}) : t('オフ'))},
-      {value: 'quotaFallback', group: G.limits, label: t('週の上限で応答がないとき'), desc: t(QUOTA_FALLBACK_LABELS[quotaFallback()])},
-      {value: 'mode', group: G.approvals, label: t('承認モード（このフォルダー）'), desc: t(LABELS[a.mode] || a.mode)},
-      {value: 'defaultMode', group: G.approvals, label: t('新しいフォルダーの承認モード'), desc: t(LABELS[defaultMode()])},
-      {value: 'lang', group: G.display, label: t('表示言語'), desc: i18n.lang() === 'en' ? 'English' : '日本語'},
-      {value: 'motion', group: G.display, label: t('スピナーのアニメーション'), desc: sw('motion')},
-      {value: 'codeWrap', group: G.display, label: t('長いコード行を折り返す'), desc: sw('codeWrap')},
-      {value: 'footerDevice', group: G.display, label: t('フッターに端末名'), desc: sw('footerDevice')},
-      {value: 'footerSlot', group: G.display, label: t('フッターに窓番号'), desc: sw('footerSlot')},
-      {value: 'footerName', group: G.display, label: t('フッターに Muse の名前'), desc: sw('footerName')},
-      {value: 'footerUsage', group: G.display, label: t('フッターに週の使用量'), desc: sw('footerUsage')},
-      {value: 'footerCwd', group: G.display, label: t('フッターにフォルダー名'), desc: sw('footerCwd')},
-      {value: 'footerSession', group: G.display, label: t('フッターにセッションID'), desc: sw('footerSession')},
-      {value: 'footerVersion', group: G.display, label: t('フッターにバージョン'), desc: sw('footerVersion')},
-      {value: 'footerClock', group: G.display, label: t('フッターに時刻'), desc: sw('footerClock')},
-      {value: 'color', group: G.display, label: t('色を使う'), desc: nextStart('color')},
-      {value: 'kitty', group: G.display, label: t('拡張キー入力'), desc: nextStart('kitty')},
-      {value: 'fullscreen', group: G.display, label: t('全画面表示（スクロールは muser 内）'), desc: nextStart('fullscreen')},
-      {value: 'bell', group: G.notify, label: t('承認・完了時のベル'), desc: sw('bell')},
+      row('agents', G.work, 'エージェント上限', t('同時 {concurrent} ／ 合計 {perTurn}', {concurrent: count(limits.concurrent), perTurn: count(limits.perTurn)}), t('並列エージェントを同時にいくつ動かすか（同時）と、1つのタスクで合計いくつまで起動できるか（合計）。0 は無制限です。')),
+      row('focus', G.work, 'Focus（完了条件の自動管理）', onOff(savedValue('focus')), t('完了条件を決めて、満たすまで自動で作業を続けます。ここで変えると保存され、次の窓からも同じになります。/focus はこの窓だけの切り替えです。')),
+      row('focusRounds', G.work, 'Focus の自動続行の回数', num('focusRounds', n => t('{n} 回', {n})), numHelp('focusRounds', t('完了条件を満たさずに止まったとき、Focus が自動で続ける回数の上限です。'))),
+      row('focusMinutes', G.work, 'Focus の自動続行の時間', num('focusMinutes', n => t('{n} 分', {n})), numHelp('focusMinutes', t('Focus が自動で続ける時間の上限です。'))),
+      row('focusLogLevel', G.work, 'Focus の判定ログ', t(FOCUS_LOG_LEVEL_LABELS[focusLogLevel()]), t('Focus が完了かどうかを判定したときに、何を記録するかです。') + ' ' + t(FOCUS_LOG_LEVEL_HELP[focusLogLevel()])),
+      row('worklog', G.work, '作業ログを残す', sw('worklog'), swHelp('worklog', t('会話ごとのやり取り・ツールの呼び出し・ファイルの変更を、この PC に記録します（/worklog で見られます）。'))),
+      row('worklogDays', G.work, '作業ログの保持日数', num('worklogDays', n => t('{n} 日', {n})), numHelp('worklogDays', t('これより古い作業ログは消します。'))),
+      row('expectMode', G.work, '想定外ストップ', t(EXPECT_MODE_LABELS[expectMode()]), t('Muse の見込みと結果が違ったときの扱いです。') + ' ' + t(EXPECT_MODE_HELP[expectMode()])),
+      row('lore', G.work, 'コードの言い伝え（lore）', sw('lore'), swHelp('lore', t('作業ログから「なぜこのコードがこうなっているか」を貯め、/lore と /why で読めるようにします。'))),
+      row('bangAutoSend', G.work, '! の結果を Muse に送る', sw('bangAutoSend'), swHelp('bangAutoSend', t('! で実行したコマンドが終わったら、その結果をすぐ Muse に送って返事をもらいます。'))),
+      row('bgAutoResume', G.work, 'バックグラウンド完了で自動再開', sw('bgAutoResume'), swHelp('bgAutoResume', t('バックグラウンドで動かしたコマンドが終わったら、自動で作業を再開します。'))),
+      row('maxToolCallsPerTurn', G.limits, '1ターンのツール呼び出し上限', num('maxToolCallsPerTurn', n => t('{n} 回', {n})), numHelp('maxToolCallsPerTurn', t('1回のやり取りで Muse がツールを呼べる回数の上限です。超えるとそこで止まります。'))),
+      row('maxNodeSlots', G.limits, '端末枠の上限', num('maxNodeSlots', n => t('{n} 個', {n})), numHelp('maxNodeSlots', t('アカウントごとに開ける muser の窓と、Muser Server が同時に開ける会話の上限です。'))),
+      row('dailyTurnLimit', G.limits, '1日のターン数の警告', num('dailyTurnLimit', n => n ? t('{n} ターン', {n}) : t('オフ')), numHelp('dailyTurnLimit', t('1日のやり取りがこの数を超えたら知らせます。0 で知らせません。'))),
+      row('quotaFallback', G.limits, '週の上限で応答がないとき', t(QUOTA_FALLBACK_LABELS[quotaFallback()]), t('週の上限に達したときの確認に {n} 秒答えがなかったら、どうするかです。', {n: QUOTA_WAIT_MS / 1000}) + ' ' + t(QUOTA_FALLBACK_HELP[quotaFallback()])),
+      row('mode', G.approvals, '承認モード（このフォルダー）', t(LABELS[a.mode] || a.mode), t('このフォルダーで、ファイルの変更やコマンドの実行を、どこまで確認なしで進めるかです。')),
+      row('defaultMode', G.approvals, '新しいフォルダーの承認モード', t(LABELS[defaultMode()]), t('初めて開くフォルダーで使う承認モードです。')),
+      row('lang', G.display, '表示言語', i18n.lang() === 'en' ? 'English' : '日本語', t('muser の画面の言語です。')),
+      row('motion', G.display, 'スピナーのアニメーション', sw('motion'), swHelp('motion', t('作業中の印を動かします。オフにすると止まった表示になります。'))),
+      row('codeWrap', G.display, '長いコード行を折り返す', sw('codeWrap'), swHelp('codeWrap', t('画面の幅より長いコードの行を折り返して表示します。'))),
+      row('footerDevice', G.display, 'フッターに端末名', sw('footerDevice'), swHelp('footerDevice', t('画面の一番下に、この PC の端末名を出します。'))),
+      row('footerSlot', G.display, 'フッターに窓番号', sw('footerSlot'), swHelp('footerSlot', t('画面の一番下に、この窓が使っている端末枠の番号を出します。'))),
+      row('footerName', G.display, 'フッターに Muse の名前', sw('footerName'), swHelp('footerName', t('画面の一番下に、Muse の名前を出します。'))),
+      row('footerUsage', G.display, 'フッターに週の使用量', sw('footerUsage'), swHelp('footerUsage', t('画面の一番下に、今週の使用量を出します。'))),
+      row('footerCwd', G.display, 'フッターにフォルダー名', sw('footerCwd'), swHelp('footerCwd', t('画面の一番下に、作業中のフォルダー名を出します。'))),
+      row('footerSession', G.display, 'フッターにセッションID', sw('footerSession'), swHelp('footerSession', t('画面の一番下に、この会話の ID を出します。'))),
+      row('footerVersion', G.display, 'フッターにバージョン', sw('footerVersion'), swHelp('footerVersion', t('画面の一番下に、muser のバージョンを出します。'))),
+      row('footerClock', G.display, 'フッターに時刻', sw('footerClock'), swHelp('footerClock', t('画面の一番下に、今の時刻を出します。'))),
+      row('color', G.display, '色を使う', sw('color'), swHelp('color', t('文字に色を付けます。')) + atStart),
+      row('kitty', G.display, '拡張キー入力', sw('kitty'), swHelp('kitty', t('対応している端末で、Shift+Enter などの細かいキーの組み合わせを受け取れるようにします。')) + atStart),
+      row('fullscreen', G.display, '全画面表示（スクロールは muser 内）', sw('fullscreen'), swHelp('fullscreen', t('muser が端末の画面全体を描き、スクロールも muser の中で行います。オフにすると従来の表示です。')) + atStart),
+      row('bell', G.notify, '承認・完了時のベル', sw('bell'), swHelp('bell', t('承認が必要になったときと、作業が終わったときにベルを鳴らします。'))),
       // A git checkout (npm link while developing) is never checked (src/update.js): "on" alone was not true there.
-      {value: 'updateCheck', group: G.notify, label: t('起動時に更新を確認'), desc: sw('updateCheck') + '  ' + t('（次回起動から）') + (switchValue('updateCheck') && update.devCheckout() ? '  ' + t('（開発用のチェックアウトなので確認しません）') : '')},
-      {value: 'skills', group: G.link, label: t('スキル'), desc: t('{n} 個オン', {n: enabledSkills})},
-      {value: 'mcp', group: G.link, label: t('MCP サーバー'), desc: t('{n} 個オン', {n: mcpOn})},
+      row('updateCheck', G.notify, '起動時に更新を確認', sw('updateCheck'), updateHelp),
+      row('skills', G.link, 'スキル', t('{n} 個オン', {n: enabledSkills}), t('Muse に使わせるスキルを、オン・オフします。')),
+      row('mcp', G.link, 'MCP サーバー', t('{n} 個オン', {n: mcpOn}), t('MCP サーバーのオン・オフと、つながっているかを見ます。')),
     ];
-    this.openMenu({title: t('設定'), hint: demo ? t('デモでは設定を保存しません。') : undefined, index, options, pick: key => {
+    // Opened by /settings: every genre closed. Reopened at a row (after a switch flips, or back
+    // from a sub-menu): that row's genre open, the cursor on it (expandAt).
+    this.openMenu({title: t('設定'), hint: demo ? t('デモでは設定を保存しません。') : undefined, filterable: true, collapsible: true, expandAt: index !== undefined, index: index ?? 0, options, pick: key => {
       const at = options.findIndex(o => o.value === key);
       if (key === 'agents') return this.agentLimitsMenu();
       if (key === 'mode') return this.slash('/mode');
@@ -989,9 +1170,11 @@ export class Controller {
     const a = this.agent, demo = a.client?.status === 'demo';
     const limits = a.agentLimits || {concurrent: 4, perTurn: 0};
     const G = {work: t('作業の進め方'), limits: t('上限と使用量'), approvals: t('承認'), display: t('表示'), terminal: t('ターミナルの表示'), notify: t('通知と更新')};
+    // Read config.json once for the whole settings model (1 statSync instead of ~35).
+    const snap = settingsSnapshot();
     const env = key => envOverride(key) || null;
-    const sw = (key, group, label, extra = {}) => ({key, kind: 'switch', group, label, value: !!savedValue(key), effective: !!switchValue(key), env: env(key), ...extra});
-    const num = (key, group, label, extra = {}) => ({key, kind: 'number', group, label, value: numberValue(key), min: NUMBERS[key].min, max: NUMBERS[key].max, env: env(key), ...extra});
+    const sw = (key, group, label, extra = {}) => ({key, kind: 'switch', group, label, value: !!savedValue(key, snap), effective: !!switchValue(key, snap), env: env(key), ...extra});
+    const num = (key, group, label, extra = {}) => ({key, kind: 'number', group, label, value: numberValue(key, snap), min: NUMBERS[key].min, max: NUMBERS[key].max, env: env(key), ...extra});
     const pick = (key, group, label, value, choices) => ({key, kind: 'choice', group, label, value, choices});
     const items = [
       {key: 'agents.concurrent', kind: 'number', group: G.work, label: t('同時に動かすエージェント数'), value: limits.concurrent, min: 0, max: 1000, zero: t('無制限')},
@@ -999,19 +1182,19 @@ export class Controller {
       sw('focus', G.work, t('Focus（完了条件の自動管理）')),
       num('focusRounds', G.work, t('Focus の自動続行の回数')),
       num('focusMinutes', G.work, t('Focus の自動続行の時間'), {unit: t('分')}),
-      pick('focusLogLevel', G.work, t('Focus の判定ログ'), focusLogLevel(), FOCUS_LOG_LEVELS.map(v => ({value: v, label: t(FOCUS_LOG_LEVEL_LABELS[v]), help: t(FOCUS_LOG_LEVEL_HELP[v])}))),
+      pick('focusLogLevel', G.work, t('Focus の判定ログ'), snap.focusLogLevel, FOCUS_LOG_LEVELS.map(v => ({value: v, label: t(FOCUS_LOG_LEVEL_LABELS[v]), help: t(FOCUS_LOG_LEVEL_HELP[v])}))),
       sw('worklog', G.work, t('作業ログを残す')),
       num('worklogDays', G.work, t('作業ログの保持日数'), {unit: t('日')}),
-      pick('expectMode', G.work, t('想定外ストップ'), expectMode(), EXPECT_MODES.map(v => ({value: v, label: t(EXPECT_MODE_LABELS[v]), help: t(EXPECT_MODE_HELP[v])}))),
+      pick('expectMode', G.work, t('想定外ストップ'), snap.expectMode, EXPECT_MODES.map(v => ({value: v, label: t(EXPECT_MODE_LABELS[v]), help: t(EXPECT_MODE_HELP[v])}))),
       sw('lore', G.work, t('コードの言い伝え（lore）')),
       sw('bangAutoSend', G.work, t('! の結果を Muse に送る')),
       sw('bgAutoResume', G.work, t('バックグラウンド完了で自動再開')),
       num('maxToolCallsPerTurn', G.limits, t('1ターンのツール呼び出し上限'), {unit: t('回')}),
       num('maxNodeSlots', G.limits, t('端末枠の上限'), {unit: t('個')}),
       num('dailyTurnLimit', G.limits, t('1日のターン数の警告'), {unit: t('ターン'), zero: t('オフ')}),
-      pick('quotaFallback', G.limits, t('週の上限で応答がないとき'), quotaFallback(), QUOTA_FALLBACKS.map(v => ({value: v, label: t(QUOTA_FALLBACK_LABELS[v]), help: t(QUOTA_FALLBACK_HELP[v])}))),
+      pick('quotaFallback', G.limits, t('週の上限で応答がないとき'), quotaFallback(snap), QUOTA_FALLBACKS.map(v => ({value: v, label: t(QUOTA_FALLBACK_LABELS[v]), help: t(QUOTA_FALLBACK_HELP[v])}))),
       pick('mode', G.approvals, t('承認モード（このフォルダー）'), a.mode, MODES.map(m => ({value: m, label: t(LABELS[m]), help: t(MODE_HELP[m]), danger: m === 'bypass'}))),
-      pick('defaultMode', G.approvals, t('新しいフォルダーの承認モード'), defaultMode(), MODES.map(m => ({value: m, label: t(LABELS[m]), help: t(MODE_HELP[m]), danger: m === 'bypass'}))),
+      pick('defaultMode', G.approvals, t('新しいフォルダーの承認モード'), snap.defaultMode, MODES.map(m => ({value: m, label: t(LABELS[m]), help: t(MODE_HELP[m]), danger: m === 'bypass'}))),
       pick('lang', G.display, t('表示言語'), i18n.lang(), [{value: 'ja', label: '日本語'}, {value: 'en', label: 'English'}]),
       sw('bell', G.notify, t('承認・完了時のベル')),
       sw('updateCheck', G.notify, t('起動時に更新を確認'), {nextStart: true}),
@@ -1030,10 +1213,10 @@ export class Controller {
       sw('fullscreen', G.terminal, t('全画面表示（スクロールは muser 内）'), {nextStart: true}),
     ];
     let skillList = [];
-    try { skillList = skills.load(a.cwd).map(s => ({name: s.name, desc: s.description || '', enabled: !!s.enabled, source: s.source || ''})); } catch {}
+    try { skillList = this.skillList().map(s => ({name: s.name, desc: s.description || '', enabled: !!s.enabled, source: s.source || ''})); } catch {}
     let mcpList = [];
     try {
-      const cfg = mcpConfig.load(), hub = a.mcp;
+      const cfg = mcpConfig.load({resolveSecrets: false}), hub = a.mcp;
       mcpList = Object.entries(cfg.mcpServers || {}).map(([name, s]) => {
         const live = hub?.servers.get(name);
         return {name, enabled: !!s.enabled, status: live?.status || (s.enabled ? 'waiting' : 'off'), tools: live?.tools?.length ?? null, error: live?.error || null};
@@ -1137,18 +1320,32 @@ export class Controller {
     // #166: a menu with no options (pc-login's empty pick list) made the modulo NaN and
     // Enter read options[0] of nothing. Escape still cancels; everything else is a no-op.
     if (!n) { if (k.escape || (k.ctrl && input === 'c')) return this.cancelMenu(); return; }
-    // Fifth f4-3: fast typing can arrive as ONE input event holding several
-    // characters. The digit test below is single-character, so a chunk like
-    // '12' matched nothing and was dropped whole; feed it digit by digit
-    // instead (stopping if a pick closed or replaced this menu on the way).
-    if (/^[0-9]{2,}$/.test(input)) { for (const ch of input) { if (this.s.menu !== m) break; this.menuKey(ch, {}); } return; }
+    // Type-to-filter (/settings, src/ui/menu-filter.mjs): typed text edits the filter, and
+    // Esc clears a filter before it closes the menu. Numbers and arrows follow what is shown.
+    if (m.filterable) {
+      const f = menuFilterKey(m, input, k);
+      if (f !== null) { this.menuBuf = ''; clearTimeout(this.menuTimer); return this.set({menu: afterFilter(withFilter(m, f))}); }
+      if (k.escape && m.filter) { this.menuBuf = ''; clearTimeout(this.menuTimer); return this.set({menu: afterFilter(withFilter(m, ''))}); }
+    }
+    // Numbers are those of the option rows on screen (a closed group's options have none).
+    const vis = m.collapsible ? menuRows(m).filter(r => r.kind === 'opt').map(r => r.i) : menuVisible(m), vn = vis.length;
+    // Fast typing can arrive as one chunk. Validate it before picking anything.
+    const digits = /^[0-9]+$/.test(input);
     // Third M19: any non-digit key abandons a buffered first digit. The timer's
     // identity guard only saved keys that REPLACED the menu object (arrows);
     // an ignored key (a letter) left buffer and timer untouched, and the digit
     // picked its item 400 ms later anyway.
-    if (!/^[0-9]$/.test(input)) { this.menuBuf = ''; clearTimeout(this.menuTimer); }
-    if (k.upArrow) return this.set({menu: {...m, index: (m.index + n - 1) % n}});
-    if (k.downArrow || k.tab) return this.set({menu: {...m, index: (m.index + 1) % n}});
+    if (!digits) { this.menuBuf = ''; clearTimeout(this.menuTimer); }
+    if (k.upArrow) return this.set({menu: m.collapsible ? menuMoveRow(m, -1) : {...m, index: menuStep(m, -1)}});
+    if (k.downArrow || k.tab) return this.set({menu: m.collapsible ? menuMoveRow(m, 1) : {...m, index: menuStep(m, 1)}});
+    // Collapsible groups: → opens the group under the cursor, ← closes it (from a heading or
+    // from one of its options, the cursor then on its heading).
+    if (m.collapsible && typeof m.side !== 'function' && (k.leftArrow || k.rightArrow)) {
+      const row = menuCurrentRow(m);
+      if (!row || String(m.filter || '').trim()) return;
+      const g = row.kind === 'group' ? row.group : m.options[row.i]?.group || '';
+      return this.set({menu: menuToggleGroup(m, g, !!k.rightArrow)});
+    }
     // A menu with pages to the side (/resume: other folders) turns them with ← / →.
     if ((k.leftArrow || k.rightArrow) && typeof m.side === 'function') return m.side(k.leftArrow ? -1 : 1);
     // A pick that throws becomes a note instead of an uncaught error that ends muser: the
@@ -1160,30 +1357,160 @@ export class Controller {
     // id, wave 8 (3)) can then act on the very row the user picked instead
     // of looking its value up again. Picks that take one argument are
     // unaffected.
-    const pick = i => { this.menuBuf = ''; clearTimeout(this.menuTimer); this.set({menu: null}); try { const r = m.pick(m.options[i].value, m.options[i]); if (r && typeof r.catch === 'function') r.catch(failed); } catch (e) { failed(e); } };
-    // Two-digit picks: menus with 10+ options (/skills, /resume) could not be picked by number
-    // at all. A first digit that could still grow (1 with 10+ options) is buffered briefly; a
-    // second digit — or the timeout — settles it.
-    if (/^[0-9]$/.test(input)) {
-      const buf = (this.menuBuf || '') + input, val = Number(buf);
-      if (val >= 1 && val <= n && (buf.length === 2 || val * 10 > n)) return pick(val - 1);
-      if (val >= 1 && val * 10 <= n) {
-        this.menuBuf = buf; clearTimeout(this.menuTimer);
+    const pick = i => { this.menuBuf = ''; clearTimeout(this.menuTimer); if ((m.filterable && m.filter) || m.collapsible) this._menuFilterMemo = {title: m.title, filter: m.filter || '', openGroups: m.openGroups || [], at: Date.now()}; this.set({menu: null}); try { const r = m.pick(m.options[i].value, m.options[i]); if (r && typeof r.catch === 'function') r.catch(failed); } catch (e) { failed(e); } };
+    // Show a pending number's row so Enter and the timer pick the same thing.
+    if (digits) {
+      const {index, buffer} = menuNumber(vis, (this.menuBuf || '') + input);
+      this.menuBuf = buffer; clearTimeout(this.menuTimer);
+      if (index === -1 && vn < 100) return; // Short menus keep their selection on an unrelated digit.
+      if (index !== -1 && !buffer) return pick(index);
+      const next = {...m, index, groupCursor: null};
+      if (buffer) {
         // Fifth f4-2: the timeout must not fire while an approval, a picker, a
         // numeric input or a decline reason covers the menu — the pick would
         // land unseen. (ask / openQuestion also clear the timer on open.)
-        this.menuTimer = setTimeout(() => { this.menuBuf = ''; if (this.s.menu === m && !this.s.approval && !this.s.question && !this.s.limitInput && !this.s.reasonFor) pick(val - 1); }, 400); this.menuTimer.unref?.();
-        return this.set({});
+        this.menuTimer = setTimeout(() => { this.menuBuf = ''; if (this.s.menu === next && !this.s.approval && !this.s.question && !this.s.limitInput && !this.s.reasonFor) pick(index); }, 400); this.menuTimer.unref?.();
       }
-      if (buf.length > 1) { this.menuBuf = ''; return this.menuKey(input, k); }
-      return;
+      return this.set({menu: next});
     }
-    if (k.return || input === '\n') return pick(m.index); // '\n': ctrl+j, fifth f4-4
+    if (k.return || input === '\n') { // '\n': ctrl+j, fifth f4-4
+      if (m.collapsible) {
+        // Enter on a heading (groupCursor) opens / closes that group; otherwise it picks the
+        // option the cursor is on (a click puts the cursor there first).
+        if (m.groupCursor != null) return this.set({menu: menuToggleGroup(m, m.groupCursor)});
+        if (!menuVisible(m).includes(m.index)) return;
+        return pick(m.index);
+      }
+      if (!vn || m.index === -1) return; return pick(menuCursor(m, vis));
+    }
     if (k.escape || (k.ctrl && input === 'c')) return this.cancelMenu();
   }
   // Closing the open menu without picking, exactly menuKey's escape (the
   // GUI's POST /menu {cancel: true}, docs/gui-protocol.md v6): the buffered
   // digit and its timer go away, the menu closes, its cancel() runs if any.
+  // ---- panels (src/ui/panel.mjs): a slash command's screen of its own ----
+  // A panel opens over the composer like a menu; Esc closes it. ↑↓ (and the wheel) move the
+  // selection, or scroll a panel with nothing to select; Enter runs the selected row's action.
+  // Reopening the same panel (a refresh) keeps the selection on the same row key.
+  openPanel(p) {
+    const old = this.s.panel;
+    let next = {index: -1, scroll: 0, ...p};
+    if (old && old.id === p.id) {
+      const key = old.rows?.[old.index]?.key, at = key != null ? (next.rows || []).findIndex(r => r.key === key) : -1;
+      next = {...next, index: at >= 0 ? at : next.index, scroll: old.scroll || 0};
+    }
+    this.set({panel: panelFirst(next)});
+  }
+  closePanel() { if (this.s.panel) this.set({panel: null}); }
+  // /usage as a panel: every Muse account's week (a row switches this conversation to it),
+  // the engines' 5-hour and weekly windows, and this PC's record. It opens at once and fills
+  // in as the plans come back.
+  usagePanel() {
+    const en = i18n.lang() === 'en';
+    const when = ms => ms ? new Date(ms).toLocaleString(en ? 'en-US' : 'ja-JP', {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
+    const {formatTokens, formatCost} = require('../turn-usage');
+    const build = (accounts, plan) => {
+      const rows = [{t: 'head', text: t('Muse（週の使用量）')}];
+      if (accounts === null) rows.push({t: 'text', tone: 'dim', text: t('読み込んでいます…')});
+      else if (!accounts.length) rows.push({t: 'text', tone: 'dim', text: t('Muse の利用状況を読み込めませんでした（muse.ai で確認できます）')});
+      for (const x of accounts || []) {
+        const name = x.label || x.id, muse = x.muse && x.muse !== 'Muse' ? x.muse : '';
+        const state = x.hasLogin === false ? t('ログインしていません') : x.device === false ? t('この PC が未登録です') : null;
+        const reset = x.resetsAt ? t('{time} にリセット', {time: when(x.resetsAt)}) : '';
+        rows.push({t: 'bar', key: 'acct:' + x.id, label: name + (x.current ? ' ●' : ''), pct: x.percentUsed, right: state || when(x.resetsAt),
+          detail: [name + (muse ? '（' + muse + '）' : ''), x.percentUsed != null ? t('週 {n}%', {n: Math.round(x.percentUsed)}) : null, reset || null, state,
+            x.current ? t('いま使っているアカウントです。') : state ? null : t('Enter でこの会話をこのアカウントに切り替えます。')].filter(Boolean).join('・'),
+          ...(x.current || state ? {} : {action: 'account:' + x.id})});
+      }
+      if (plan?.topupValue) rows.push({t: 'kv', label: t('追加購入分'), value: String(plan.topupValue)});
+      let engines = {};
+      try { engines = require('../engines/usage.js').read() || {}; } catch {}
+      const recs = Object.entries(engines).filter(([, r]) => r && Array.isArray(r.windows));
+      if (recs.length) {
+        rows.push({t: 'gap'}, {t: 'head', text: t('エンジン（5時間 ／ 1週間）')});
+        for (const [k, r] of recs) {
+          const five = r.windows.find(w => w.name === 'five_hour'), week = r.windows.find(w => w.name === 'seven_day');
+          const name = ({claude: 'Claude', codex: 'Codex', agy: 'agy'})[r.kind] || r.kind;
+          const label = name + (r.account ? '（' + r.account + '）' : '');
+          const part = (w, l) => w ? l + ' ' + w.usedPercent + '%' + (w.resetsAt ? '（' + t('{time} にリセット', {time: when(w.resetsAt)}) + '）' : '') : null;
+          rows.push({t: 'bar', key: 'eng:' + k, label, pct: five ? five.usedPercent : null, pct2: week ? week.usedPercent : null,
+            detail: [part(five, t('5時間')), part(week, t('1週間')), t('{n} 分前の値（最後の会話のとき）', {n: Math.max(0, Math.round((Date.now() - (r.at || Date.now())) / 60000))})].filter(Boolean).join('・')});
+        }
+      }
+      try {
+        const sm = usage.summary(), num = n => (n ? formatTokens(n) : '—');
+        rows.push({t: 'gap'}, {t: 'head', text: t('この PC（muser の記録）')},
+          {t: 'grid', head: true, cells: ['', t('今日'), t('7日'), t('累計')]},
+          {t: 'grid', cells: [t('ターン'), String(sm.today.turns ?? 0), String(sm.last7.turns ?? 0), '—']},
+          {t: 'grid', cells: [t('ツール'), String(sm.today.toolCalls ?? 0), String(sm.last7.toolCalls ?? 0), '—']},
+          {t: 'grid', cells: [t('入力'), num(sm.today.realInTokens), num(sm.last7.realInTokens), num(sm.allTime.realInTokens)]},
+          {t: 'grid', cells: [t('出力'), num(sm.today.realOutTokens), num(sm.last7.realOutTokens), num(sm.allTime.realOutTokens)]});
+        // The user's own models, per provider: a field the server never
+        // reported is —, a short sum says 以上, an estimated cost says 約.
+        if (sm.providers?.length) {
+          const cached = b => b.cachedIn === undefined ? '—' : b.cachedPartial ? t('{value}以上', {value: formatTokens(b.cachedIn)}) : formatTokens(b.cachedIn);
+          const created = b => b.createdIn === undefined ? '—' : b.createdPartial ? t('{value}以上', {value: formatTokens(b.createdIn)}) : formatTokens(b.createdIn);
+          const cost = b => b.cost === undefined ? '—' : b.costEstimated && b.costPartial ? t('約{cost}以上', {cost: formatCost(b.cost)})
+            : b.costEstimated ? t('約{cost}', {cost: formatCost(b.cost)}) : b.costPartial ? t('{cost}以上', {cost: formatCost(b.cost)}) : formatCost(b.cost);
+          rows.push({t: 'gap'}, {t: 'head', text: t('自前のモデル')},
+            {t: 'grid', head: true, cells: ['', t('今日'), t('7日'), t('累計')]});
+          for (const p of sm.providers) {
+            const w = [p.today, p.last7, p.allTime];
+            rows.push(
+              {t: 'grid', cells: [p.label + ' ' + t('入力'), ...w.map(b => num(b.in))]},
+              {t: 'grid', cells: ['　' + t('キャッシュ'), ...w.map(cached)]},
+              {t: 'grid', cells: ['　' + t('キャッシュ作成'), ...w.map(created)]},
+              {t: 'grid', cells: ['　' + t('出力'), ...w.map(b => num(b.out))]},
+              {t: 'grid', cells: ['　' + t('料金'), ...w.map(cost)]},
+              {t: 'grid', cells: ['　' + t('ターン'), ...w.map(b => String(b.turns ?? 0))]});
+          }
+        }
+      } catch {}
+      return {id: 'usage', title: t('使用量'), rows};
+    };
+    this.openPanel(build(null, this.s.plan));
+    const accountsP = typeof this.apiAccounts === 'function' ? this.apiAccounts({plans: true}).then(r => r?.accounts || [], () => []) : Promise.resolve([]);
+    const planP = this.refreshPlan().catch(() => null);
+    return Promise.all([accountsP, planP]).then(([accounts, plan]) => {
+      if (this.s.panel?.id !== 'usage') return; // closed meanwhile
+      this.openPanel(build(accounts, plan || this.s.plan));
+    });
+  }
+  panelKey(input, k) {
+    const p = this.s.panel;
+    if (k.escape || (k.ctrl && input === 'c') || input === 'q') return this.closePanel();
+    if (k.upArrow) return this.set({panel: panelStep(p, -1)});
+    if (k.downArrow || k.tab) return this.set({panel: panelStep(p, 1)});
+    if (k.pageUp || k.pageDown) return this.set({panel: panelPage(p, k.pageUp ? -1 : 1)});
+    if (k.return || input === '\n') { const a = p.rows?.[p.index]?.action; if (a) return this.panelAction(a); }
+  }
+  // A click on a panel row (the fullscreen screen): select it, and run its action if it has one.
+  panelClick(row) {
+    const p = this.s.panel;
+    if (!p || this.s.approval || this.s.question || this.s.menu || !p.rows?.[row]) return;
+    this.set({panel: {...p, index: row, ...(p.id === 'usage' ? {scroll: 0} : {})}});
+    const a = p.rows[row].action;
+    if (a) return this.panelAction(a);
+  }
+  // What a panel row's action does: 'account:<id>' switches this conversation's account,
+  // 'slash:<command>' runs a slash command (the panel closes first either way).
+  panelAction(action) {
+    const a = String(action || '');
+    this.closePanel();
+    if (a.startsWith('account:')) return this.slash('/account ' + a.slice(8));
+    if (a.startsWith('slash:')) return this.slash(a.slice(6));
+  }
+  // A click on a row of the open menu (the fullscreen screen, src/ui/fs/buttons.mjs): a genre
+  // heading opens or closes, an option is picked as Enter on it would.
+  menuClick(row) {
+    const m = this.s.menu;
+    if (!m || this.s.approval || this.s.question) return;
+    this.menuBuf = ''; clearTimeout(this.menuTimer);
+    if (row?.kind === 'group') return m.collapsible ? this.set({menu: menuToggleGroup(m, row.group)}) : undefined;
+    if (row?.kind !== 'opt' || !m.options?.[row.i]) return;
+    this.set({menu: {...m, index: row.i, groupCursor: null}});
+    return this.menuKey('', {return: true});
+  }
   cancelMenu() {
     const m = this.s.menu;
     if (!m) return;
@@ -1548,6 +1875,7 @@ export class Controller {
     // keys; the numeric input is still there when the menu closes.
     if (this.s.menu && !this.s.reasonFor) return this.menuKey(input, k);
     if (this.s.limitInput) return this.limitKey(input, k);
+    if (this.s.panel && !this.s.reasonFor) return this.panelKey(input, k);
     // #158: reasonFor was second-class in key routing — a menu opening while a decline
     // reason was being typed stole every key, and a deadline-less call stayed unresolved
     // forever. While a reason is pending the composer keys win; the menu is still there
@@ -1653,11 +1981,11 @@ export class Controller {
       return this.submit(text);
     }
     if (input === '\n') return this.insert('\n'); // ctrl+j
-    if (k.backspace) { if (pos) { const n = lastClusterLen(text.slice(0, pos)); this.setText(text.slice(0, pos - n) + text.slice(pos), pos - n); } return; }
-    if (k.delete) { const n = firstClusterLen(text.slice(pos)); if (n) this.setText(text.slice(0, pos) + text.slice(pos + n), pos); return; }
-    if (k.leftArrow) { if (pos) this.set({pos: pos - lastClusterLen(text.slice(0, pos))}); return; }
-    if (k.rightArrow) { const n = firstClusterLen(text.slice(pos)); if (n) this.set({pos: pos + n}); return; }
-    if (k.home || (k.ctrl && input === 'a')) return this.set({pos: text.lastIndexOf('\n', pos - 1) + 1});
+    if (k.backspace) { if (pos) { const n = lastClusterLenAt(text, pos); this.setText(text.slice(0, pos - n) + text.slice(pos), pos - n); } return; }
+    if (k.delete) { const n = firstClusterLenAt(text, pos); if (n) this.setText(text.slice(0, pos) + text.slice(pos + n), pos); return; }
+    if (k.leftArrow) { if (pos) this.set({pos: pos - lastClusterLenAt(text, pos)}); return; }
+    if (k.rightArrow) { const n = firstClusterLenAt(text, pos); if (n) this.set({pos: pos + n}); return; }
+    if (k.home || (k.ctrl && input === 'a')) return this.set({pos: lineStartAt(text, pos)});
     if (k.end || (k.ctrl && input === 'e')) { const e = text.indexOf('\n', pos); return this.set({pos: e < 0 ? text.length : e}); }
     if (k.ctrl && input === 'u') return this.setText(text.slice(pos), 0);
     if (k.ctrl && input === 'k') return this.setText(text.slice(0, pos), pos);
@@ -1693,7 +2021,7 @@ export class Controller {
     // they used to be dead keys there — history is single-line only, and no
     // line movement existed, so a pasted multi-line prompt could not be edited.
     if ((k.upArrow || k.downArrow) && text.includes('\n')) {
-      const lineStart = text.lastIndexOf('\n', pos - 1) + 1;
+      const lineStart = lineStartAt(text, pos);
       // The column is in grapheme clusters, not UTF-16 units (fifth f4-1):
       // a UTF-16 column could land inside a ZWJ emoji / flag / combining
       // sequence on the target line, and typing there split the cluster.
@@ -1711,7 +2039,7 @@ export class Controller {
           if (this.hIndex > 0) { this.saveHistEdit(); this.hIndex--; return this.setText(this.histText(this.hIndex)); }
           return;
         }
-        const prevEnd = lineStart - 1, prevStart = text.lastIndexOf('\n', prevEnd - 1) + 1;
+        const prevEnd = lineStart - 1, prevStart = lineStartAt(text, prevEnd);
         return this.set({pos: prevStart + offsetAtClusterCol(text.slice(prevStart, prevEnd), col)});
       }
       const lineEnd = text.indexOf('\n', pos);
@@ -1844,17 +2172,22 @@ export class Controller {
       const list = mention.complete(at.fragment, this.agent.cwd, 10000);
       if (!list.length) return;
       const format = pick => { const q = /\s/.test(pick) ? '"' + pick + '"' : pick; return pick.endsWith('/') ? q : q + ' '; };
-      const ins = format(list[0]), nt = text.slice(0, at.start) + ins + text.slice(pos);
-      this.tabState = {kind: 'at', start: at.start, idx: 0, list, format, text: nt, end: at.start + ins.length};
+      const idx = this.atIndex(at.fragment, list.length);
+      const ins = format(list[idx]), nt = text.slice(0, at.start) + ins + text.slice(pos);
+      this.tabState = {kind: 'at', start: at.start, idx, list, format, text: nt, end: at.start + ins.length};
       return this.setText(nt, at.start + ins.length);
     }
     if (text.startsWith('/') && !text.slice(0, pos).includes(' ')) {
       const word = text.slice(0, pos);
-      const list = COMMANDS.map(([n]) => n).filter(n => n.startsWith(word) && n !== word);
+      const matches = this.slashList(word);
+      const list = matches.filter(n => n !== word);
       if (!list.length) return;
+      // The footer includes the exact command; Tab cycles only its longer matches.
+      const pick = word === text ? matches[this.slashIndex(word, matches.length)] : null;
+      const idx = Math.max(0, list.indexOf(pick));
       const format = name => list.length === 1 ? name + ' ' : name;
-      const ins = format(list[0]), nt = ins + text.slice(pos);
-      this.tabState = {kind: 'slash', start: 0, idx: 0, list, format, text: nt, end: ins.length};
+      const ins = format(list[idx]), nt = ins + text.slice(pos);
+      this.tabState = {kind: 'slash', start: 0, idx, list, format, text: nt, end: ins.length};
       return this.setText(nt, ins.length);
     }
   }
@@ -1881,7 +2214,23 @@ export class Controller {
     const drefs = (() => { try { return skills.dollarRefs(text, this.agent.cwd); } catch { return {names: [], disabled: []}; } })();
     return drefs.names.length ? drefs.names.map(n => skills.skillSentence(n)).join(' ') + ' ' + text : text;
   }
-  async submit(text, {fromQuestion = false} = {}) {
+  // A Claude Code or Codex in a terminal shares this conversation (src/server/claude-live-host.js,
+  // codex-live-host.js): a prompt typed there — or sent by the phone — shows here as a turn,
+  // drawn from what that CLI records (the engine adapter's observe path; `where` says which
+  // CLI and from which record). Nothing is sent. One plain leg, no Focus.
+  // False when this conversation is busy (its own turn is already drawing that CLI).
+  async observeEngineTurn(text, where = {}) {
+    const a = this.agent;
+    if (this.s.busy || !a || a.main?.turn || a.main?.starting || a.focusRun || a._switching) return false;
+    this.push({type: 'user', text}); this.sawText = false;
+    this.set({busy: true, turnStart: Date.now(), status: ''});
+    a.liveObserve = {text, ...where};
+    a.beginUserTurn?.();
+    try { await a.runTurn(a.main, text, {display: text}); }
+    catch (e) { a.liveObserve = null; if (this.s.busy) { this.set({busy: false}); this.push({type: 'end', ok: false, error: e.message}); } }
+    return true;
+  }
+  async submit(text, {fromQuestion = false, panels} = {}) {
     this.resumeEpoch = (this.resumeEpoch || 0) + 1; // a send supersedes a resume still loading (#177)
     // Focus fix: a picker answer held in the queue while an account was
     // being added (the addingAccount branch below) keeps its fromQuestion
@@ -1938,7 +2287,10 @@ export class Controller {
         if (this.queue.length >= MAX_QUEUE) { this.note(t('キューがいっぱいです（最大 {max} 件）。', {max: MAX_QUEUE}), 'error'); return this.flash(t('キューがいっぱいです')); }
         this.queue.push(text); this.agent.focusInputPending = true; this.set({queue: [...this.queue]}); return this.flash(t('アカウントを切り替えています。そのあと送ります'));
       }
-      if (text.trimStart().startsWith('/')) return this.slash(text.trim());
+      if (text.trimStart().startsWith('/')) {
+        this._panelsOk = panels !== false;
+        try { return this.slash(text.trim()); } finally { this._panelsOk = true; }
+      }
       // Leading spaces too: a "! command" copied from Muse's reply on screen comes with its indent.
       if (text.trimStart().startsWith('!')) return this.bang(text.trimStart().slice(1).trim());
     }
@@ -2061,12 +2413,13 @@ export class Controller {
     // so a raw escape kept verbatim (an OSC 52 in command output) would be executed
     // by the terminal then, long after the call itself finished.
     const text = stripEmbeds(frames(String(output || ''))).trimEnd();
+    const lines = text ? text.split('\n').length : 0;
     if (text) {
-      this.outputs.push({id: call.id, at: Date.now(), command: call.command, summary: call.summary || '', text});
+      this.outputs.push({id: call.id, at: Date.now(), command: call.command, summary: call.summary || '', text, lines});
       if (this.outputs.length > OUTPUTS_MAX_ITEMS) this.discardOutput(this.outputs.shift());
       this.spillOutputs();
     }
-    return text ? text.split('\n').length : 0;
+    return lines;
   }
   // Two caps, kept separate. Memory: at most outputsMaxChars of text is held in
   // memory; past that the oldest in-memory texts spill, oldest first, to this
@@ -2098,6 +2451,7 @@ export class Controller {
     // still only drop THIS conversation's files (another conversation's
     // spills are its own to drop), so the loop also stops when this side is
     // down to its last spilled entry, as with one oversize entry above.
+    if (!this.outputs.some(o => o.file)) return;
     const diskMax = this.outputsMaxChars * 4;
     let folderBytes = this.spillFolderBytes();
     while (folderBytes > diskMax) {
@@ -2134,6 +2488,37 @@ export class Controller {
   }
   discardOutput(o) { if (o && o.file) { try { fs.unlinkSync(o.file); } catch {} } }
   // The full text of a kept output, wherever it currently lives.
+  // Async bounded reader for GuiServer GET /api/outputs so spilled files never
+  // block the event loop or allocate full multi-MB strings just to slice to 1 MB.
+  async outputTextAsync(o, maxChars = 1024 * 1024) {
+    if (!o) return {text: '', truncated: false};
+    if (typeof o.text === 'string') {
+      const truncated = o.text.length > maxChars;
+      return {text: truncated ? o.text.slice(0, maxChars) : o.text, truncated};
+    }
+    if (o.file) {
+      let fh;
+      try {
+        fh = await fs.promises.open(o.file, 'r');
+        // Worst case UTF-8 is 4 bytes per char; read bounded bytes to avoid loading multi-MB spills.
+        const maxBytes = maxChars * 4 + 16;
+        const st = await fh.stat();
+        const toRead = Math.min(st.size, maxBytes);
+        const buf = Buffer.allocUnsafe(toRead);
+        let offset = 0;
+        while (offset < toRead) {
+          const r = await fh.read(buf, offset, toRead - offset, offset);
+          if (!r.bytesRead) break;
+          offset += r.bytesRead;
+        }
+        const s = buf.subarray(0, offset).toString('utf8');
+        const truncated = s.length > maxChars || offset < st.size;
+        return {text: truncated ? s.slice(0, maxChars) : s, truncated};
+      } catch { return {text: '', truncated: false}; }
+      finally { try { await fh?.close(); } catch {} }
+    }
+    return {text: '', truncated: false};
+  }
   outputText(o) {
     if (!o) return '';
     if (typeof o.text === 'string') return o.text;
@@ -2162,7 +2547,20 @@ export class Controller {
     this.set({bangRunning: {call, tail: []}});
     // The live tail is sanitised per line, like Muse's streaming tool output: drawn
     // raw, an escape in the command's output would be executed by the terminal live.
-    const onOut = chunk => { const r = this.s.bangRunning; if (!r || r.call !== call) return; const lines = frames(chunk).split('\n').map(l => stripEmbeds(frames(l))).filter(l => l.trim()); this.set({bangRunning: {...r, tail: [...r.tail, ...lines].slice(-5)}}); };
+    const onOut = chunk => {
+      const r = this.s.bangRunning; if (!r || r.call !== call) return;
+      const rawLines = String(chunk ?? '').replace(/\r+\n/g, '\n').split('\n');
+      const added = [];
+      for (let i = rawLines.length - 1; i >= 0 && added.length < 5; i--) {
+        if (!rawLines[i].trim()) continue;
+        const clean = stripEmbeds(frames(rawLines[i]));
+        if (clean.trim()) added.push(clean);
+      }
+      if (!added.length) return;
+      added.reverse();
+      const tail = added.length >= 5 ? added : [...r.tail, ...added].slice(-5);
+      this.set({bangRunning: {...r, tail}});
+    };
     try {
       const stop = this.bangStop = new AbortController();
       const r = await LOCAL['system.run'].run({command: cmd}, this.agent.ctx, stop.signal, onOut);
@@ -2187,6 +2585,17 @@ export class Controller {
       if (switchValue('bangAutoSend')) this.sendBangNotes();
     } catch (e) { this.set({bangRunning: null}); this.push({type: 'tool', call: {...call, ok: false, error: e.message}}); }
   }
+  // Who else on this PC holds stored chat [id]. In the Server, hostHolders (set by
+  // SessionsHost) names its other conversations on it and the standalone windows / execs are
+  // read from their files; a standalone window also asks the resident Servers. Never throws:
+  // a check that cannot run lets the resume go ahead, as before the check existed.
+  async resumeHolders(id) {
+    try {
+      const holders = require('../session-holders.js');
+      if (typeof this.hostHolders === 'function') return [...holders.localHolders(id), ...(this.hostHolders(id) || [])];
+      return await holders.allHolders(id);
+    } catch { return []; }
+  }
   // A resumed chat: its turns from the local transcript (Muse fills in only what is missing),
   // the last ones on screen, and the todo list as it was.
   async showResumed(s, {startup = false} = {}) {
@@ -2195,11 +2604,33 @@ export class Controller {
     // A chat lives on the Muse of the account it was started on: continuing it here, on another
     // account, sent its id to a Muse that never saw it. Say which account holds it instead.
     // A chat saved before multi-account support names no account: it was the first one's.
+    // The same holds for a chat on a local model (/model): its history is kept on this PC for
+    // that model, and Muse never saw it — and a Muse chat cannot continue on a local model.
+    if (!startup && (s.provider || a.local) && (s.provider || null) !== (a.local ? a.provider.id : null)) {
+      const providers = require('../providers.js');
+      const p = s.provider ? providers.get(s.provider) : null;
+      if (s.provider && !p) return this.note(t('この会話のモデル（{id}）が providers.json にありません。', {id: s.provider}), 'error');
+      const label = p ? providers.display(p.label, p.model) : providers.display('Muse', require('../accounts.js').get(s.account || 'default')?.label || s.account || 'default');
+      return this.note(t('この会話は {label} のものです。/model で切り替えてから再開してください。', {label}), 'error');
+    }
     const ownerId = s.account || 'default';
-    if (!startup && a.accountId && ownerId !== a.accountId) {
+    if (!startup && !s.provider && a.accountId && ownerId !== a.accountId) {
       const owner = require('../accounts.js').get(ownerId);
       return this.note(owner ? t('この会話はアカウント {label} のものです。/account {id} で切り替えてから再開してください。', {label: owner.label, id: owner.id})
                              : t('この会話のアカウント（{id}）はもうありません。', {id: ownerId}), 'error');
+    }
+    // 0.3.9: a chat another muser on this PC has open (a standalone window, a muser exec,
+    // another conversation of this Server) is not taken over here: two devices on one chat
+    // lose each other's work. The GUI switches chats with /resume, so this route needs the
+    // same check the Server's open route and the startup resume have.
+    if (!startup) {
+      // In the Server, the other screens' idle conversations on this chat give it up first.
+      if (typeof this.hostRelease === 'function') { try { await this.hostRelease(s.id); } catch {} }
+      const held = await this.resumeHolders(s.id);
+      if (held.length) {
+        const holders = require('../session-holders.js');
+        return this.note(t('この会話は {where} で開いています。そちらを閉じてから開いてください。', {where: held.map(h => holders.holderText(h)).join('、')}), 'error');
+      }
     }
     // #177: everything below awaits (gateway, transcript). A send in the meantime bumps
     // resumeEpoch (submit / turn-start) — the history is then NOT spliced under the new
@@ -2216,7 +2647,8 @@ export class Controller {
     // Reading the chat from Muse needs the gateway, which may still be connecting at startup.
     if (sessions.transcript(s.id).length < (s.turns || 0)) { try { await a.ensureConnected?.(); } catch {} }
     let res;
-    try { res = await transcript.forResume(s, a.client); } catch { res = {turns: sessions.transcript(s.id), from: 'local'}; }
+    // A local model's chat is only in the local transcript: Muse is not asked for it.
+    try { res = await transcript.forResume(s, s.provider ? null : a.client); } catch { res = {turns: sessions.transcript(s.id), from: 'local'}; }
     if (!startup && (epoch !== this.resumeEpoch || this.s.busy || a.session !== prevSession)) return;
     // #175/#176: shell notes and the standing goal belong to the chat being left, the
     // same as bangNotes/todos already were: the old chat's shell completion must not leak
@@ -2224,7 +2656,7 @@ export class Controller {
     // Wave 16 (4): attachments and the held queue are the old chat's too —
     // clear the attachments, and drop the queue with a note saying how
     // many entries were cancelled (dropQueueForTransition).
-    if (!startup) { a.session = s; a.ctx.readFiles.clear(); a.ctx.todos = []; this.bangNotes = []; this.shellNotes = []; this.shellPending = false; this.dropQueueForTransition(); this.set({todos: [], goal: a.standingGoal?.() || null, attachments: []}); }
+    if (!startup) { a.session = s; a.ctx.readFiles.clear(); a.ctx.todos = []; this.bangNotes = []; this.shellNotes = []; this.shellPending = false; this.dropQueueForTransition(); this.set({todos: [], goal: a.standingGoal?.() || null, attachments: [], context: null}); }
     const turns = res.turns, shown = turns.slice(-10);
     // Wave 13: the local transcript held fewer turns than the conversation
     // has AND the missing ones could not be fetched either (forResume fell
@@ -2364,7 +2796,7 @@ export class Controller {
     // wait and the registration steps all show there (state.addFlow, drawn by the view),
     // and the chat only keeps the outcome — added, cancelled or failed.
     this.set({addFlow: {lines: [], busy: null}});
-    let slashCmd = null;
+    let slashCmd = null, addFailure = null;
     try {
       let name = String(label || '').trim();
       if (!name) {
@@ -2387,27 +2819,112 @@ export class Controller {
         const {account, same, sameCheckFailed} = await impl({label: name, ui: this.accountUi(), log: s => { const line = String(s).trim().replace(/^…\s*/, ''); if (!this.flowLine(line)) this.flash(line, 300000); }});
         this.flash('');
         this.note(t('アカウント {label} を追加しました。/account で切り替えられます。', {label: account.label}));
-        if (same) this.note(t('注意: {label} は {other} と同じ muse.ai アカウントです。使用量は共通なので、別のアカウントでログインし直すか `muser account remove {id}` で消してください。', {label: account.label, other: same.label, id: account.id}));
+        if (same) this.note(t('注意: {label} は {other} と同じ muse.ai アカウントです。使用量は共通なので、不要なら `/account remove {label}` で消してください。', {label: account.label, other: same.label}));
         // Wave 15: a duplicate check that never ran is not "no duplicate" —
         // account-add flags it (sameCheckFailed) and it is said here, while
         // the user can still act on it.
         if (sameCheckFailed) this.note(t('注意: 同じ Muse かどうかの確認ができませんでした。別のアカウントと同じ Muse だった場合、使用量は共通です。'));
       } catch (e) {
         this.flash('');
-        this.note(t('アカウントを追加できませんでした: {error}', {error: e.message}), 'error');
+        // A failure muser can name and offer a way out of is said in its own words below, once
+        // the add screen has closed (its retry runs a flow of its own).
+        if (e && e.accountKept && ACCOUNT_FIXABLE.has(e.code)) addFailure = e;
+        else this.note(t('アカウントを追加できませんでした: {error}', {error: e.message}), 'error');
         // Wave 15: account-add's attached outcome travels with the error
         // (src/account-add.js) — show it: an account whose login landed
         // STAYS (with the command that finishes its device registration),
         // a rollback leftover is named, and a failed rollback is said too.
         // Without these the bare failure hid all three, and a retry only
         // met "that name already exists".
-        if (e.accountKept) this.note(t('アカウント {label} は残っています（ログインは済んでいます）。端末登録の続きは `muser login --account {id}` で行えます。', {label: e.accountKept.label, id: e.accountKept.id}));
+        if (e.accountKept) this.note(t('アカウント {label} は残っています（ログインは済んでいます）。端末登録の続きは `/account login {label}` で行えます。', {label: e.accountKept.label}));
         if (e.rollbackLeftover) this.note(t('巻き戻しで消せなかったものが残っています: {dir}　Edge を閉じてから削除してください。残っていると、同じ名前で追加したときに前のログインが戻ります。', {dir: e.rollbackLeftover}));
         if (e.rollbackError) this.note(t('巻き戻しにも失敗しました: {error}', {error: e.rollbackError}), 'error');
       } finally { this.addingAccount = false; }
       }
     } finally { this.set({addFlow: null}); }
+    if (addFailure) {
+      const kept = require('../accounts.js').get(addFailure.accountKept.id);
+      await this.accountFailure(addFailure, addFailure.accountKept.label, kept ? () => this.repairAccountFlow(kept) : null);
+    }
     if (slashCmd) return this.submit(slashCmd);
+  }
+  // /account login <name>: an account that exists but cannot be used yet (no login, a lapsed
+  // one, or this PC not registered) is finished on the add screen, with the add's prompts.
+  async repairAccountFlow(target) {
+    const a = this.agent;
+    if (a.client?.status === 'demo') return this.note(t('デモではログインできません。'));
+    if (this.addingAccount || this.loggingIn) return;
+    if (this.s.busy || a.busy) return this.note(t('アカウントのログインは作業が終わってから行ってください。'));
+    const accounts = require('../accounts.js');
+    // Its own login is forced when the files are there but the account still could not be
+    // used (a lapsed login): then nothing else would change.
+    const login = accounts.hasLogin(target.id) && accounts.hasDevice(target.id);
+    this.set({addFlow: {lines: [], busy: null}});
+    this.addingAccount = true;
+    this.flash(t('アカウント {label} にログインします。', {label: target.label}), 300000);
+    let failure = null;
+    try {
+      const impl = this.accountRepairImpl || ((id, opts) => require('../account-add.js').repairAccount(id, opts));
+      await impl(target.id, {login, ui: this.accountUi(), log: s => { const line = String(s).trim().replace(/^…\s*/, ''); if (!this.flowLine(line)) this.flash(line, 300000); }});
+      this.flash('');
+      this.note(t('アカウント {label} を使えるようにしました。/account で切り替えられます。', {label: target.label}));
+    } catch (e) {
+      this.flash('');
+      failure = e;
+    } finally { this.addingAccount = false; this.set({addFlow: null}); }
+    if (!failure) return;
+    if (!ACCOUNT_FIXABLE.has(failure.code)) return this.note(t('アカウント {label} を使えるようにできませんでした: {error}', {label: target.label, error: failure.message}), 'error');
+    await this.accountFailure(failure, target.label, () => this.repairAccountFlow(target));
+  }
+  // An account step that failed on something muser can name (src/pc-login.js, secure-store,
+  // core/pc-auth): said without pointing at a terminal command, and the way out offered right
+  // here — the muse.ai token page, or setting an unreadable stored file aside (renamed, kept)
+  // and trying again. Every window (the terminal's, the GUI's) gets the same.
+  async accountFailure(e, label, retry) {
+    const ask = async (title, options) => { try { return await this.menuPromise({title, options}); } catch { return null; } };
+    if (e.code === 'sdk-token-limit') {
+      this.note(t('{label}: この muse.ai アカウントは、PC の登録に使うトークンが上限まで使われています。トークンの管理ページで使っていないトークンを削除してから、/account login {label} でやり直してください。', {label}), 'error');
+      if (await ask(t('トークンの管理ページを開きますか？'), [{value: 'open', label: t('管理ページを開く')}, {value: 'later', label: t('あとで')}]) === 'open') this.openPage(e.url);
+      return;
+    }
+    if (e.code === 'desktop-token-unverified') {
+      this.note(t('{label}: Muse Desktop Community に保存されたトークンが、このアカウントのものか確認できません。Muse Desktop Community でサインインし直してから、/account login {label} でやり直してください。', {label}), 'error');
+      return;
+    }
+    // store-unreadable / sdk-issue-unknown: the file is named on the error (storeName).
+    this.note(e.code === 'store-unreadable'
+      ? t('{label}: 保存されているログイン情報を読み込めませんでした（壊れているか、別の Windows ユーザーで作られた可能性があります）。', {label})
+      : t('{label}: 前回、この PC のトークンを発行している途中で止まったため、発行されたかどうか分かりません。トークンの管理ページで確かめてから、やり直してください。', {label}), 'error');
+    if (!e.storeName) return;
+    const v = await ask(t('読めないファイルを退避して、やり直しますか？（ファイルは名前を変えて残します）'), [{value: 'fix', label: t('退避してやり直す')}, ...(e.url ? [{value: 'open', label: t('管理ページを開く')}] : []), {value: 'later', label: t('あとで')}]);
+    if (v === 'open') return this.openPage(e.url);
+    if (v !== 'fix') return;
+    try { (this.storeQuarantine || (name => require('../secure-store.js').quarantine(name)))(e.storeName); }
+    catch (qe) { return this.note(t('退避できませんでした: {error}', {error: qe.message}), 'error'); }
+    if (retry) await retry();
+  }
+  // A muse.ai page in the PC's browser (the server runs on this PC, for every window).
+  openPage(url) {
+    if (typeof url !== 'string' || !/^https:\/\//.test(url)) return;
+    if (this.openPageImpl) return this.openPageImpl(url);
+    try {
+      const {spawn} = require('node:child_process');
+      const [cmd, args] = process.platform === 'win32' ? ['explorer.exe', [url]] : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
+      spawn(cmd, args, {detached: true, stdio: 'ignore', windowsHide: true}).unref();
+    } catch (err) { this.note(t('ページを開けませんでした: {error}', {error: err.message}), 'error'); }
+  }
+  // /account remove <name>: what `muser account remove` does, asked first. The first account
+  // and one a conversation is using stay.
+  async removeAccountFlow(target) {
+    const accounts = require('../accounts.js');
+    if (target.id === accounts.DEFAULT_ID) return this.note(t('最初のアカウントは削除できません。'), 'error');
+    if (target.id === this.agent.accountId) return this.note(t('使っているアカウントは削除できません。先に /account で切り替えてください。'), 'error');
+    let ok;
+    try { ok = await this.menuPromise({title: t('{label} を削除しますか？（ログイン情報も消えます）', {label: target.label}), options: [{value: true, label: t('削除する')}, {value: false, label: t('やめる')}]}); }
+    catch { ok = false; }
+    if (ok !== true) return this.note(t('削除をやめました。'));
+    try { const r = accounts.remove(target.id) || {}; this.note(r.leftover ? t('{label} を削除しました。消せなかったものが残っています: {dir}　Edge を閉じると消せます。', {label: target.label, dir: r.leftover}) : t('{label} を削除しました。', {label: target.label})); }
+    catch (e) { this.note(t('{label} を削除できませんでした: {error}', {label: target.label, error: e.message}), 'error'); }
   }
   // /account: a picker over the pool, or a switch by name. A switch is only ever run
   // between turns — picked mid-turn it becomes a reservation for the turn's end (see the
@@ -2415,11 +2932,17 @@ export class Controller {
   // announced by the 'account' event. Adding is /account add (see addAccountFlow above).
   async accountCommand(arg) {
     const a = this.agent;
-    if (a.client?.status === 'demo') return this.note(t('アカウントは1つだけです（追加は `muser account add <名前>`）'));
+    if (a.client?.status === 'demo') return this.note(t('デモではアカウントを追加できません。'));
     const accounts = require('../accounts.js');
     if (arg) {
       const add = /^add(?:\s+([\s\S]*))?$/.exec(arg.trim());
       if (add) return this.addAccountFlow(add[1] || '');
+      const sub = /^(login|remove)\s+([\s\S]+)$/.exec(arg.trim());
+      if (sub) {
+        const target = accounts.resolve(sub[2].trim());
+        if (!target) return this.note(t('アカウントが見つかりません: {id}', {id: sub[2].trim()}), 'error');
+        return sub[1] === 'login' ? this.repairAccountFlow(target) : this.removeAccountFlow(target);
+      }
       const target = accounts.resolve(arg);
       if (!target) return this.note(t('アカウントが見つかりません: {id}', {id: arg}), 'error');
       // By name too, the target's login and device are checked first (local files only, no
@@ -2442,35 +2965,241 @@ export class Controller {
       if (v === '__add__') return this.addAccountFlow('');
       if (v === '__cancel__') { const r = this.accountSwitchReservation; this.clearAccountReservation(); return this.note(t('アカウント切替の予約を取り消しました（{label}）', {label: r?.label || ''})); }
       const target = accounts.get(v);
-      if (target) this.requestAccountSwitch(target, all.find(s => s.id === v) || null);
+      if (!target) return;
+      const st = all.find(s => s.id === v) || null;
+      // An account that cannot be used yet is finished here (login, this PC's registration)
+      // instead of a refused switch that points elsewhere.
+      if (st && (!st.hasLogin || !st.device) && target.id !== a.accountId) return this.repairAccountFlow(target);
+      this.requestAccountSwitch(target, st);
     }});
+  }
+  // /model: every Muse account and every local model from providers.json, each as
+  // "<provider>の<model>" (a Muse account has no model name: its account name stands in).
+  // With an argument, a switch by key or label. Only between turns: a switch starts a new chat.
+  async modelCommand(arg) {
+    const a = this.agent;
+    if (a.client?.status === 'demo') return this.note(t('デモでは {cmd} は使えません。', {cmd: '/model'}));
+    const providers = require('../providers.js');
+    if (arg) {
+      const r = providers.resolve(arg);
+      // An engine (Codex / Claude / agy) is not a main model in muser's own windows any more.
+      if (r.choice?.provider?.engine) return this.note(t('{label} はメインのモデルにはできません。サブエージェント（agent.spawn の model）として使えます。', {label: r.choice.label}), 'error');
+      if (r.status === 'ambiguous') return this.note(t('複数のモデルにあてはまります: {list}', {list: r.candidates.map(c => c.label).join(' / ')}), 'error');
+      if (!r.choice) return this.note(t('モデルが見つかりません: {name}（/model で一覧）', {name: arg}), 'error');
+      return this.requestModelSwitch(r.choice);
+    }
+    const {choices, problems} = providers.mainChoices();
+    const current = a.providerKey?.() || 'muse:' + (a.accountId || 'default');
+    const options = choices.map(c => ({value: c.key, label: (c.key === current ? '● ' : '○ ') + c.label, desc: c.kind === 'muse' ? t('Muse（週の使用量で管理）') : c.provider.engine ? t('この PC の {name}（考える・道具・承認は {name} 自身が行います）', {name: c.provider.label}) : t('{url} · コンテキスト {n} トークン', {url: c.provider.baseURL, n: c.provider.contextLimit.toLocaleString('en-US')}), mark: c.key === current}));
+    const hint = problems.length ? t('providers.json の問題: {list}', {list: problems.join(' / ')}) : (choices.some(c => c.kind !== 'muse') ? t('切り替えると新しい会話から始まります') : t('自前のモデルは {file} に登録します', {file: providers.file()}));
+    this.openMenu({title: t('モデル'), hint, options, pick: key => { const c = choices.find(x => x.key === key); if (c) this.requestModelSwitch(c); }});
+  }
+  // The outcome rides back as a value too (gui-protocol v7): {ok: true, result:
+  // 'switched' | 'same'} or {ok: false, status, error} — the GUI API (apiModelSwitch)
+  // answers from it instead of scraping the note this still leaves on screen.
+  async requestModelSwitch(choice) {
+    const a = this.agent;
+    if (choice.key === (a.providerKey?.() || '')) { this.note(t('今のモデルが {label} です。', {label: choice.label})); return {ok: true, result: 'same'}; }
+    if (this.s.busy || a.busy || this.accountSwitching || a._switching) { const error = t('作業中はモデルを切り替えられません。ターンが終わってから /model を使ってください。'); this.note(error); return {ok: false, status: 409, error}; }
+    if (choice.kind === 'muse') {
+      const accounts = require('../accounts.js');
+      const target = accounts.get(choice.accountId);
+      if (!target) { const error = t('アカウントが見つかりません: {id}', {id: choice.accountId}); this.note(error, 'error'); return {ok: false, status: 404, error}; }
+      // Back from a local model: Muse again on the window's own account, then (when the pick
+      // names another account) the ordinary account switch, with its checks.
+      if (a.local) {
+        try { await a.useProvider(null); } catch (e) { const error = t('モデルを切り替えられませんでした: {error}', {error: e.message}); this.note(error, 'error'); return {ok: false, status: 500, error}; }
+        if (target.id === a.accountId) return {ok: true, result: 'switched'};
+      }
+      let st = null;
+      try { st = (await require('../account-pool.js').statuses({plans: false})).find(s => s.id === target.id) || null; } catch {}
+      return this.requestAccountSwitch(target, st);
+    }
+    try { await a.useProvider(choice.provider); }
+    catch (e) { const error = t('モデルを切り替えられませんでした: {error}', {error: e.message}); this.note(error, 'error'); return {ok: false, status: 500, error}; }
+    return {ok: true, result: 'switched'};
   }
   // One pick, from the menu or by name: unusable accounts say what is missing, the current
   // account cancels any reservation, and a pick made mid-turn is reserved for the turn's
   // end instead of being refused.
+  // The outcome rides back as a value too (gui-protocol v7): {ok: true, result:
+  // 'switched' | 'reserved' | 'cancelled' | 'same'} or {ok: false, status, error} —
+  // the GUI API (apiAccountSwitch) answers from it instead of scraping the note
+  // this still leaves on screen. A plain switch is awaited to completion.
   requestAccountSwitch(target, st, {auto = false} = {}) {
     const a = this.agent;
+    // On a local model there is no account switch to make or reserve: a reservation
+    // made now would be executed at every turn end and fail there every time (the
+    // agent refuses account switches while local), so it would never clear.
+    if (a.local) { const error = t('自前のモデルを使っている間はアカウントを切り替えられません。/model で Muse のアカウントを選んでください。'); this.note(error); return {ok: false, status: 400, error}; }
     // deep c1 #9: a switch already in flight — a second one would overwrite
     // a.pendingHandoff mid-await and mix the two handoffs up.
-    if (this.accountSwitching) return this.note(t('アカウントを切り替えています…'));
-    if (st && !st.hasLogin) return this.note(t('{label} はログインしていません。`muser login --account {id}` でログインしてください。', {label: target.label, id: target.id}), 'error');
-    if (st && !st.device) return this.note(t('{label} はこの PC が未登録です。`muser pc-login --account {id}` で登録してください。', {label: target.label, id: target.id}), 'error');
+    if (this.accountSwitching) { const error = t('アカウントを切り替えています…'); this.note(error); return {ok: false, status: 409, error}; }
+    if (st && !st.hasLogin) { const error = t('{label} はログインしていません。`/account login {label}` でログインしてください。', {label: target.label}); this.note(error, 'error'); return {ok: false, status: 400, error}; }
+    if (st && !st.device) { const error = t('{label} はこの PC が未登録です。`/account login {label}` で登録してください。', {label: target.label}); this.note(error, 'error'); return {ok: false, status: 400, error}; }
     if (target.id === a.accountId) {
-      if (this.accountSwitchReservation) { const r = this.accountSwitchReservation; this.clearAccountReservation(); return this.note(t('アカウント切替の予約を取り消しました（{label}）', {label: r.label})); }
-      return this.note(t('今のアカウントが {label} です。', {label: target.label}));
+      if (this.accountSwitchReservation) { const r = this.accountSwitchReservation; this.clearAccountReservation(); this.note(t('アカウント切替の予約を取り消しました（{label}）', {label: r.label})); return {ok: true, result: 'cancelled'}; }
+      this.note(t('今のアカウントが {label} です。', {label: target.label})); return {ok: true, result: 'same'};
     }
     if (this.s.busy || a.busy) {
       this.accountSwitchReservation = {id: target.id, label: target.label, auto};
       this.set({accountReserved: target.label});
-      return this.note(t('このターンが終わったら {label} に切り替えます', {label: target.label}));
+      this.note(t('このターンが終わったら {label} に切り替えます', {label: target.label}));
+      return {ok: true, result: 'reserved'};
     }
     return this.switchToAccount(target, {reason: auto ? 'quota' : 'manual'})
-      .then(() => { if (!this.drainQueueOnce() && auto && turnFailed(this.lastTurnEnd) && !this.queue.length) this.resumeAfterHandover(); })
-      .catch(e => this.note(t('アカウントを切り替えられませんでした: {error}', {error: e.message}), 'error'));
+      .then(() => { if (!this.drainQueueOnce() && auto && turnFailed(this.lastTurnEnd) && !this.queue.length) this.resumeAfterHandover(); return {ok: true, result: 'switched'}; })
+      .catch(e => { const error = t('アカウントを切り替えられませんでした: {error}', {error: e.message}); this.note(error, 'error'); return {ok: false, status: 500, error}; });
   }
   clearAccountReservation() {
     this.accountSwitchReservation = null;
     this.set({accountReserved: null});
+  }
+  // ---- GUI API (docs/gui-protocol.md v7): accounts / models as data ----
+  // The GUI used to send "/account" as a chat message and scrape the menu that
+  // came back. These four methods answer the same questions directly, from the
+  // same sources the slash commands use (account-pool statuses, providers
+  // choices, requestAccountSwitch / requestModelSwitch), and report the switch
+  // outcome as a value. In demo mode they run on the fake accounts / model
+  // below and only move this conversation's state (account / provider) with a
+  // note — nothing connects anywhere.
+  demoGui() { return this.agent.client?.status === 'demo'; }
+  demoAccountIdNow() { if (!this.demoAccountId) this.demoAccountId = this.agent.accountId || 'default'; return this.demoAccountId; }
+  demoModelChoices() {
+    const providers = require('../providers.js');
+    const current = this.demoLocal ? DEMO_LOCAL_MODEL.key : 'muse:' + this.demoAccountIdNow();
+    const models = DEMO_ACCOUNTS.map(a => ({key: 'muse:' + a.id, label: providers.display('Muse', a.label), kind: 'muse', current: 'muse:' + a.id === current, account: a.id, muse: a.muse}));
+    models.push({key: DEMO_LOCAL_MODEL.key, label: providers.display(DEMO_LOCAL_MODEL.provider.label, DEMO_LOCAL_MODEL.provider.model), kind: 'local', current: DEMO_LOCAL_MODEL.key === current, provider: DEMO_LOCAL_MODEL.provider.label, model: DEMO_LOCAL_MODEL.provider.model, baseURL: DEMO_LOCAL_MODEL.provider.baseURL, contextLimit: DEMO_LOCAL_MODEL.provider.contextLimit});
+    return {models, problems: []};
+  }
+  async apiAccounts({plans = true} = {}) {
+    const a = this.agent;
+    if (this.demoGui()) {
+      const cur = this.demoAccountIdNow();
+      return {accounts: DEMO_ACCOUNTS.map(x => ({id: x.id, label: x.label, current: x.id === cur, hasLogin: true, device: true, percentUsed: plans ? x.percentUsed : null, resetsAt: null, available: true, muse: x.muse, avatar: false})), reserved: this.accountSwitchReservation ? {id: this.accountSwitchReservation.id, label: this.accountSwitchReservation.label} : null, local: !!this.demoLocal};
+    }
+    const accounts = require('../accounts.js');
+    this.prepareAccountSwitch();
+    let all;
+    try { all = await require('../account-pool.js').statuses({plans}); }
+    catch { all = accounts.list().map(x => ({id: x.id, label: x.label, hasLogin: accounts.hasLogin(x.id), device: accounts.hasDevice(x.id), available: null, percentUsed: null, plan: null})); }
+    const cur = typeof a.effectiveAccountId === 'function' ? a.effectiveAccountId() : a.accountId;
+    return {
+      // v8: each account's Muse as last seen (name, and whether its picture is kept for
+      // GET /api/account-avatar), so the menu shows every account's own Muse.
+      accounts: all.map(s => ({id: s.id, label: s.label, current: s.id === cur, hasLogin: !!s.hasLogin, device: !!s.device, percentUsed: s.percentUsed ?? s.plan?.percentUsed ?? null, resetsAt: s.plan?.resetsAt ?? null, available: s.available ?? (!!s.hasLogin && !!s.device),
+        muse: s.id === cur && this.s.muse?.name ? this.s.muse.name : accounts.museName(s.id), avatar: require('../account-avatars.js').has(s.id)})),
+      reserved: this.accountSwitchReservation ? {id: this.accountSwitchReservation.id, label: this.accountSwitchReservation.label} : null,
+      local: !!a.local,
+    };
+  }
+  // Someone is looking at the account list (the GUI's account menu, the phone's accounts
+  // screen): every other account that can be switched to is connected now, in the
+  // background, so the pick does not wait for it — a VM muse.ai suspended takes up to a
+  // minute to wake. Never awaited; a failure only means that switch connects the slow way.
+  prepareAccountSwitch() {
+    const a = this.agent;
+    if (a.local || !a.accountPool?.prepare || this.accountSwitching) return;
+    let accounts;
+    try { accounts = require('../accounts.js'); } catch { return; }
+    const cur = typeof a.effectiveAccountId === 'function' ? a.effectiveAccountId() : a.accountId;
+    for (const x of accounts.list()) {
+      if (x.id === cur) continue;
+      try { if (!accounts.hasLogin(x.id) || !accounts.hasDevice(x.id)) continue; } catch { continue; }
+      a.accountPool.prepare(x).catch(() => {});
+    }
+  }
+  async apiAccountSwitch(body) {
+    if (body?.cancel === true) {
+      if (this.accountSwitchReservation) { const r = this.accountSwitchReservation; this.clearAccountReservation(); this.note(t('アカウント切替の予約を取り消しました（{label}）', {label: r.label})); }
+      return {ok: true, result: 'cancelled'};
+    }
+    const id = body.id;
+    if (this.demoGui()) {
+      const target = DEMO_ACCOUNTS.find(x => x.id === id);
+      if (!target) return {ok: false, status: 404, error: t('アカウントが見つかりません: {id}', {id})};
+      if (this.demoLocal) { const error = t('自前のモデルを使っている間はアカウントを切り替えられません。/model で Muse のアカウントを選んでください。'); this.note(error); return {ok: false, status: 400, error}; }
+      if (target.id === this.demoAccountIdNow()) { this.note(t('今のアカウントが {label} です。', {label: target.label})); return {ok: true, result: 'same'}; }
+      this.demoAccountId = target.id;
+      this.set({account: {id: target.id, label: target.label}});
+      this.note(t('アカウントを {label} に切り替えました。Muse 側の会話は新しいチャットから始まります。', {label: target.label}));
+      return {ok: true, result: 'switched'};
+    }
+    const accounts = require('../accounts.js');
+    const target = accounts.get(id);
+    if (!target) return {ok: false, status: 404, error: t('アカウントが見つかりません: {id}', {id})};
+    let st = null;
+    if (target.id !== this.agent.accountId) { try { st = (await require('../account-pool.js').statuses({plans: false})).find(s => s.id === target.id) || null; } catch {} }
+    return this.requestAccountSwitch(target, st);
+  }
+  // engines: the phone app (src/remote-compat) still offers the coding CLIs as a conversation's
+  // model; muser's own windows do not (providers.mainChoices).
+  apiModels({engines = false} = {}) {
+    if (this.demoGui()) return this.demoModelChoices();
+    const a = this.agent;
+    const providers = require('../providers.js');
+    const {choices, problems} = providers.mainChoices({}, {engines});
+    const current = a.providerKey?.() || 'muse:' + (a.accountId || 'default');
+    // v8: the parts of the label as data (account; provider and model), so a window can lay
+    // them out instead of showing "Museのdefault" / "Colabのcoder-next" as one string.
+    return {models: choices.map(c => ({key: c.key, label: c.label, kind: c.kind === 'muse' ? 'muse' : c.provider.engine ? 'engine' : 'local', current: c.key === current, ...(c.kind === 'muse' ? {account: c.accountId, muse: require('../accounts.js').museName(c.accountId)} : c.provider.engine ? {engine: c.kind, provider: c.provider.label, model: c.provider.model, ...(c.provider.account ? {account: c.provider.account} : {})} : {provider: c.provider.label, model: c.provider.model, baseURL: c.provider.baseURL, contextLimit: c.provider.contextLimit})})), problems, engineUsage: (() => { try { return require('../engines/usage.js').snapshot(); } catch { return {}; } })()};
+  }
+  async apiModelSwitch(key, {engines = false} = {}) {
+    if (this.demoGui()) {
+      const {models} = this.demoModelChoices();
+      const m = models.find(x => x.key === key);
+      if (!m) return {ok: false, status: 404, error: t('モデルが見つかりません: {name}（/model で一覧）', {name: key})};
+      if (m.current) { this.note(t('今のモデルが {label} です。', {label: m.label})); return {ok: true, result: 'same'}; }
+      if (this.s.busy || this.agent.busy) { const error = t('作業中はモデルを切り替えられません。ターンが終わってから /model を使ってください。'); this.note(error); return {ok: false, status: 409, error}; }
+      if (m.kind === 'muse') {
+        const target = DEMO_ACCOUNTS.find(x => 'muse:' + x.id === key);
+        this.demoLocal = false; this.demoAccountId = target.id;
+        this.set({provider: null, account: {id: target.id, label: target.label}});
+      } else {
+        this.demoLocal = true;
+        this.set({provider: {id: DEMO_LOCAL_MODEL.provider.id, label: m.label, limit: DEMO_LOCAL_MODEL.provider.contextLimit}});
+      }
+      this.note(t('モデルを {label} に切り替えました。新しい会話から始まります。', {label: m.label}));
+      return {ok: true, result: 'switched'};
+    }
+    const providers = require('../providers.js');
+    const choice = providers.mainChoices({}, {engines}).choices.find(c => c.key === key);
+    if (!choice) return {ok: false, status: 404, error: t('モデルが見つかりません: {name}（/model で一覧）', {name: key})};
+    return this.requestModelSwitch(choice);
+  }
+  // ---- This conversation's own file changes (gui-protocol v7 C) ----
+  // Recorded here, on the main agent's tool-end, because every front-end's
+  // turns pass through it — the real Agent's edit tools (their call carries
+  // params.path, a patch carries view.files) and the demo script's alike.
+  // The list and its sequence live on the session object, so sessions.save
+  // carries them into the index and a resumed conversation keeps them.
+  syncSessionChanges() {
+    const sess = this.agent.session || null, sid = sess?.id || null;
+    if (this._changesSid !== sid) {
+      this._changesSid = sid;
+      this._sessionChanges = Array.isArray(sess?.changedFiles) ? sess.changedFiles.filter(x => typeof x === 'string') : [];
+      this._changesSeq = Number.isSafeInteger(sess?.changesSeq) && sess.changesSeq > 0 ? sess.changesSeq : 0;
+    }
+    return sess;
+  }
+  sessionChangesSnapshot() { this.syncSessionChanges(); return {files: [...(this._sessionChanges || [])], seq: this._changesSeq || 0}; }
+  noteSessionChange(call) {
+    if (!call?.ok || !SESSION_EDIT_COMMANDS.has(call.command)) return;
+    const raw = [];
+    if (call.command === 'code.apply_patch') { for (const f of call.view?.files || []) if (typeof f?.path === 'string' && f.path) raw.push(f.path); }
+    if (!raw.length && typeof call.params?.path === 'string' && call.params.path) raw.push(call.params.path);
+    if (!raw.length) return;
+    const sess = this.syncSessionChanges();
+    const cwd = path.resolve(this.agent.cwd || '.');
+    let changed = false;
+    for (const p of raw) {
+      const rel = path.relative(cwd, path.resolve(cwd, p)).split(path.sep).join('/');
+      if (!rel || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) continue;
+      if (!this._sessionChanges.includes(rel)) this._sessionChanges.push(rel);
+      this._changesSeq++; changed = true;
+    }
+    if (!changed) return;
+    if (sess) { sess.changedFiles = [...this._sessionChanges]; sess.changesSeq = this._changesSeq; try { sessions.save(sess); } catch {} }
   }
   // The switch itself, through the pool so a pre-connected (warmed) bundle is reused.
   // The handoff note for the new account's Muse is built BEFORE the old session is
@@ -2697,7 +3426,7 @@ export class Controller {
         ? t('週間リミットに到達しました（週の使用量 {n}%）', {n: p.percentUsed})
         : t('週間リミットに到達しました');
     this.openMenu({quotaChoice: token, title: quotaTitle,
-      hint: (target ? (p.topupBalance === 0 ? t('このまま続けるか、新しいアカウントで引き継ぐか選んでください') : t('このまま追加を利用するか、新しいアカウントで引き継ぐか選んでください')) : deadHint || t('引き継げるアカウントがありません（どれも上限か未設定です。追加は `muser account add <名前>`）'))
+      hint: (target ? (p.topupBalance === 0 ? t('このまま続けるか、新しいアカウントで引き継ぐか選んでください') : t('このまま追加を利用するか、新しいアカウントで引き継ぐか選んでください')) : deadHint || t('引き継げるアカウントがありません（どれも上限か未設定です。追加は `/account add`）'))
         + (fallbackLabel ? ' · ' + t('{n} 秒答えがなければ「{action}」', {n: Math.ceil(this.quotaWaitMs / 1000), action: fallbackLabel}) : ''),
       options, pick: v => decide(v)});
     clearTimeout(this.quotaTimer);
@@ -2763,12 +3492,14 @@ export class Controller {
     // The demo is offline: it asked muse.ai for the real plan with the saved login (the footer of
     // `muser demo` showed the user's own weekly usage) at start and after every turn.
     if (this.agent.client?.status === 'demo') return Promise.resolve(null);
+    // A local model has no Muse plan: the footer shows its context use instead.
+    if (this.agent.local) return Promise.resolve(null);
     // One request per account: a read still running for the account a switch just left was
     // shared with the new account's refresh, and its week landed in the new account's footer.
     const web = this.agent.web || undefined;
     if (this.planLoading && this.planLoadingWeb === web) return this.planLoading;
     this.planLoadingWeb = web;
-    const loading = this.planLoading = usage.plan(web).then(p => { if ((this.agent.web || undefined) !== web) return null; this.set({plan: p}); return p; }).catch(() => null)
+    const loading = this.planLoading = usage.plan(web).then(p => { if ((this.agent.web || undefined) !== web) return null; if (this.agent.local) return null; this.set({plan: p}); return p; }).catch(() => null)
       .finally(() => { if (this.planLoading === loading) this.planLoading = null; });
     return loading;
   }
@@ -2862,7 +3593,7 @@ export class Controller {
       if (!this.onReload) {
         return this.note([t('muser を {version} に更新しました。', {version: installed ? 'v' + installed : t('最新版')}),
           t('この窓は常駐 Server に繋がっているため、Server を入れ直すまで新版にはなりません。'),
-          ...(id ? [t('このフォルダーの直前の会話の続きから再開するには: muser resume {id}', {id})] : [t('このフォルダーの直前の会話は、muser -c で開き直すと再開できます。')])]);
+          ...(id ? [t('Server を再起動したあと、このフォルダーの直前の会話（ID: {id}）は /resume で開き直せます。', {id})] : [t('Server を再起動したあと、このフォルダーの直前の会話は /resume で開き直せます。')])]);
       }
       this.note(id
         ? t('muser を {version} に更新しました。muser -c で開き直すと、新しい版でこのフォルダーの直前の会話から使えます（会話 ID: {id}）。', {version: installed ? 'v' + installed : t('最新版'), id})
@@ -3214,7 +3945,91 @@ export class Controller {
       this.note(t('クラッシュ調査に失敗しました: {error}', {error: e.message}), 'error');
     });
   }
+  // Slash commands that show something answer with a screen of their own in a terminal window
+  // (panels, src/ui/panel.mjs; 2026-12-12): /usage /status /todos as panels, /help as a menu
+  // like /settings, and the commands that print lines (TEXT_PANEL_CMDS) with those lines in a
+  // scrollable panel. Elsewhere (the GUI, the phone: _panelsOk false) they print as before.
   slash(line) {
+    const cmd = /^(\S+)/.exec(line)?.[1];
+    if (this._panelsOk) {
+      if (cmd === '/status') return this.statusPanel();
+      if (cmd === '/help' && !/^\S+\s+\S/.test(line)) return this.helpMenu();
+      if (cmd === '/todos') return this.todosPanel();
+      if (TEXT_PANEL_CMDS.has(cmd)) return this.textPanel(line);
+    }
+    return this.slashRun(line);
+  }
+  // A command's printed lines, gathered into a panel: notes it writes while it runs (and until
+  // its promise settles) go to the panel instead of the chat. One or two lines (a usage hint,
+  // a refusal) stay notes.
+  textPanel(line) {
+    const got = [], orig = this.note;
+    this.note = (lines, level) => { got.push({lines: [].concat(lines), level}); };
+    const finish = () => {
+      if (this.note !== orig) this.note = orig;
+      const total = got.reduce((n, g) => n + g.lines.length, 0);
+      if (total <= 2) { for (const g of got) orig.call(this, g.lines, g.level); return; }
+      const rows = [];
+      for (const g of got) {
+        if (rows.length) rows.push({t: 'gap'});
+        for (const l of g.lines) rows.push(String(l ?? '') === '' ? {t: 'gap'} : {t: 'text', text: String(l), ...(g.level === 'error' ? {tone: 'warn'} : {})});
+      }
+      this.openPanel({id: 'text:' + line, title: line, rows});
+    };
+    let r;
+    try { r = this.slashRun(line); } catch (e) { this.note = orig; throw e; }
+    if (r && typeof r.then === 'function') return r.then(v => { finish(); return v; }, e => { finish(); throw e; });
+    finish();
+    return r;
+  }
+  // /status as a panel: what this window is connected to and working on. The approval mode,
+  // the account and the usage rows open their own screens on Enter.
+  statusPanel() {
+    const a = this.agent, LOCAL = a.local ? a.provider : null;
+    const gw = a.client?.status === 'connected' ? t('接続中') : a.client?.status === 'demo' ? 'demo' : String(a.client?.status || '');
+    const rows = [];
+    if (LOCAL) { try { rows.push({t: 'kv', key: 'model', label: t('モデル'), value: require('../providers.js').display(LOCAL.label, LOCAL.model), detail: LOCAL.baseURL || ''}); } catch {} }
+    rows.push({t: 'kv', key: 'muse', label: 'Muse', value: this.museName + '  ' + c.faint(t('ゲートウェイ') + ' ' + (LOCAL ? t('この会話では使いません') : gw))});
+    rows.push({t: 'kv', key: 'device', label: t('端末'), value: String(a.constructor?.DEVICE || '') + (a.nodeSlot?.slot ? c.faint('  ' + t('窓 {n}', {n: a.nodeSlot.slot})) : '') + '  ' + (LOCAL ? c.faint(t('この会話では使いません')) : a.device?.connected ? c.green(t('接続中')) : c.red(t('未接続')))});
+    rows.push({t: 'kv', key: 'session', label: t('会話'), value: a.session?.title || t('(新規)'), detail: String(a.session?.id || '')});
+    rows.push({t: 'kv', key: 'cwd', label: t('場所'), value: String(a.cwd || ''), detail: String(a.cwd || '')});
+    rows.push({t: 'kv', key: 'mode', label: t('承認'), value: t(LABELS[a.mode] || a.mode), detail: t('Enter で承認モードを選びます。'), action: 'slash:/permissions'});
+    if (a.accountId) rows.push({t: 'kv', key: 'account', label: t('アカウント'), value: a.accountLabel && a.accountLabel !== a.accountId ? a.accountLabel + c.faint('  ' + a.accountId) : a.accountId, detail: t('Enter でアカウントを選びます。'), action: 'slash:/account'});
+    const p = this.s.plan;
+    if (p && typeof p.percentUsed === 'number') rows.push({t: 'bar', key: 'plan', label: t('週の使用量'), pct: p.percentUsed, detail: t('Enter で使用量の画面を開きます。'), action: 'slash:/usage'});
+    this.openPanel({id: 'status', title: t('状態'), rows});
+  }
+  // /todos as a panel: Muse's todo list, the one being worked on marked.
+  todosPanel() {
+    // Like the live rows, draw a missing item from a saved turn as an empty checkbox.
+    const todos = (this.s.todos || []).map(td => td ?? {});
+    const mark = td => (td.status === 'completed' ? c.faint('☒ ') : td.status === 'in_progress' ? c.accent('◼ ') : c.gray('☐ '));
+    const rows = todos.map((td, i) => ({t: 'text', text: mark(td) + (td.status === 'completed' ? c.faint(String(td.content ?? '')) : td.status === 'in_progress' ? c.bold(String(td.content ?? '')) : String(td.content ?? ''))}));
+    const done = todos.filter(td => td.status === 'completed').length;
+    this.openPanel({id: 'todos', title: 'Todo', hint: todos.length ? t('{done} / {n} 完了', {done, n: todos.length}) : '', rows, empty: t('Todo はまだありません。')});
+  }
+  // /help as a menu shaped like /settings: the commands by genre, folded, with a search field,
+  // and the keys. Picking a command puts it into the composer.
+  helpMenu(index) {
+    const G = {chat: t('会話'), work: t('作業の進め方'), info: t('情報と記録'), conf: t('設定とアカウント'), other: t('その他'), keys: t('キー操作')};
+    const genre = n => ['/new', '/clear', '/resume', '/compact', '/export', '/exit', '/reload', '/init'].includes(n) ? G.chat
+      : ['/focus', '/goal', '/agent', '/agents', '/bg', '/todos', '/hunt', '/race', '/overnight', '/proof', '/image', '/output', '/skill'].includes(n) ? G.work
+      : ['/status', '/usage', '/help', '/worklog', '/debug', '/lore', '/why', '/parity', '/crash'].includes(n) ? G.info
+      : ['/settings', '/lang', '/permissions', '/mode', '/perm', '/model', '/account', '/login', '/mcp', '/skills', '/update'].includes(n) ? G.conf : G.other;
+    const order = [G.chat, G.work, G.info, G.conf, G.other];
+    const cmds = COMMANDS.filter(([n]) => n.startsWith('/')).map(([n, d]) => ({value: n, label: n, desc: t(d), help: t(d), group: genre(n), keys: n.slice(1)}))
+      .sort((x, y) => order.indexOf(x.group) - order.indexOf(y.group));
+    const keyText = [t('  enter 送信 · {bs}+enter / ctrl+j 改行 · ↑↓ 履歴（@ 補完中は候補の移動） · esc 中断 · esc ×2 入力を消す · shift+tab 承認モード · tab コマンド補完 · ctrl+c ×2 終了 · ctrl+d ×2 終了', {bs: '\\'}),
+      t('  ctrl+a / ctrl+e 行頭・行末 · ctrl+u / ctrl+k カーソルの前・後ろを消す · ctrl+w 単語を消す · ctrl+o 直近の出力を全文 · alt+v / ctrl+v 画像を貼る · 空の入力で backspace 添付を外す · @ ファイル · ! シェル · $ スキル')]
+      .flatMap(x => x.trim().split(' · '));
+    const keys = keyText.map((k, i) => ({value: 'key:' + i, label: k, group: G.keys}));
+    const options = [...cmds, ...keys];
+    this.openMenu({title: t('ヘルプ'), filterable: true, collapsible: true, expandAt: index !== undefined, index: index ?? 0, options, pick: v => {
+      if (String(v).startsWith('key:')) return this.helpMenu(options.findIndex(o => o.value === v));
+      this.set({text: v + ' ', pos: (v + ' ').length});
+    }});
+  }
+  slashRun(line) {
     // The argument is the rest of the line as typed: a multi-line task after /agent or /skill had
     // its line breaks and indentation squeezed into single spaces.
     const m = /^(\S+)\s*([\s\S]*)$/.exec(line), cmd = m[1], arg = m[2], a = this.agent;
@@ -3310,20 +4125,24 @@ export class Controller {
     }
     if (cmd === '/login') return this.login();
     if (cmd === '/account') return this.accountCommand(arg);
+    if (cmd === '/model') return this.modelCommand(arg);
     if (cmd === '/update') return this.runUpdate();
     if (cmd === '/reload') return this.reload();
     if (cmd === '/output') {
       if (!this.outputs.length) return this.note(t('まだ PC 操作の出力はありません。'));
       const list = [...this.outputs].reverse();
       return this.openMenu({title: t('PC 操作の出力'), index: 0,
-        options: list.map((o, i) => ({value: i, label: o.command.replace(/^code\./, '') + '  ' + String(o.summary).slice(0, 60), desc: t('{n} 行', {n: this.outputText(o).split('\n').length})})),
+        options: list.map((o, i) => ({value: i, label: o.command.replace(/^code\./, '') + '  ' + String(o.summary).slice(0, 60), desc: t('{n} 行', {n: o.lines ?? this.outputText(o).split('\n').length})})),
         pick: i => this.showOutput(list[i])});
     }
+    if (cmd === '/usage' && this._panelsOk) return this.usagePanel();
     if (cmd === '/usage') {
       this.flash(t('Muse の利用状況を確認しています…'), 20000);
       return this.refreshPlan().then(p => {
         this.flash('');
-        this.note([...(p ? usage.formatPlan(p).split('\n') : [t('Muse の利用状況を読み込めませんでした（muse.ai で確認できます）')]), '', ...usage.formatSummary().split('\n')]);
+        // The engines' plans too (src/engines/usage.js: the last values they gave during a turn).
+        const engineLines = (() => { try { return require('../engines/usage.js').formatLines(); } catch { return []; } })();
+        this.note([...(p ? usage.formatPlan(p).split('\n') : [t('Muse の利用状況を読み込めませんでした（muse.ai で確認できます）')]), '', ...usage.formatSummary().split('\n'), ...(engineLines.length ? ['', ...engineLines] : [])]);
       });
     }
     if (cmd === '/export') {
@@ -3410,7 +4229,7 @@ export class Controller {
       // and queued text for it was delivered there. Clear the attachments,
       // and drop the queue with a note saying how many were cancelled.
       this.dropQueueForTransition();
-      this.set({todos: [], focus: null, goal: a.standingGoal?.() || null, attachments: []});
+      this.set({todos: [], focus: null, goal: a.standingGoal?.() || null, attachments: [], context: null});
       if (cmd === '/clear') return this.set({clearCount: this.s.clearCount + 1, entries: [{id: nextId++, type: 'banner'}]});
       return this.note(t('新しい会話を始めます。'));
     }
@@ -3422,15 +4241,16 @@ export class Controller {
       // menu itself windows long lists (12 rows plus a count of the rest) and its
       // digit buffer picks 10+ by number, so no slice is needed here — with
       // it, chats past the ninth were silently unreachable from the menu.
-      const list = sessions.recent(a.cwd).filter(s => s.turns);
+      const list = sessions.recent(a.cwd).filter(s => s.turns && !sessions.sharedFromTerminal(s));
       // Another account's chat is marked before it is picked (it cannot be continued here; see showResumed).
-      const elsewhere = s => { const id = s.account || 'default'; if (!a.accountId || id === a.accountId) return ''; try { return ' · ' + t('アカウント {label}', {label: require('../accounts.js').get(id)?.label || id}); } catch { return ''; } };
+      const elsewhere = s => { if (s.provider) { try { const p = require('../providers.js').get(s.provider); return ' · ' + (p ? require('../providers.js').display(p.label, p.model) : s.provider); } catch { return ' · ' + s.provider; } } const id = s.account || 'default'; if (!a.accountId || id === a.accountId) return ''; try { return ' · ' + t('アカウント {label}', {label: require('../accounts.js').get(id)?.label || id}); } catch { return ''; } };
       if (!arg) {
         // Every folder's chats, a page per folder: this folder first, then the others by their
         // newest chat; ← / → turn the pages (the list only ever showed this exact folder, so
         // chats from a window opened elsewhere looked lost).
         const here = String(a.cwd || '').toLowerCase(), byFolder = new Map();
-        for (const s of sessions.recent().filter(x => x.turns)) {
+        const withTurns = sessions.recent().filter(x => x.turns), shared = withTurns.filter(sessions.sharedFromTerminal).length;
+        for (const s of withTurns.filter(x => !sessions.sharedFromTerminal(x))) {
           const key = String(s.cwd || '').toLowerCase();
           if (!byFolder.has(key)) byFolder.set(key, {cwd: s.cwd || '', list: []});
           byFolder.get(key).list.push(s);
@@ -3442,7 +4262,7 @@ export class Controller {
           const f = folders[fi], other = f.cwd.toLowerCase() !== here;
           const where = other ? (f.cwd || t('（フォルダー不明）')) : t('このフォルダー');
           this.openMenu({title: t('会話を再開') + ' · ' + where + (folders.length > 1 ? '  (' + (fi + 1) + '/' + folders.length + ')' : ''),
-            hint: [folders.length > 1 ? t('← → でほかのフォルダー') : '', other ? t('ほかのフォルダーの会話は、この窓のフォルダーで続きます') : ''].filter(Boolean).join(' · ') || undefined,
+            hint: [folders.length > 1 ? t('← → でほかのフォルダー') : '', other ? t('ほかのフォルダーの会話は、この窓のフォルダーで続きます') : '', shared ? t('ターミナルの Claude Code・Codex の会話 {n} 件は出していません（/resume 検索語 で開けます）', {n: shared}) : ''].filter(Boolean).join(' · ') || undefined,
             // Wave 8 (3): the row itself is the resume target (carried on the
             // option, handed back by menuKey as pick's second argument). The
             // old pick re-looked the id up with sessions.find, which refuses

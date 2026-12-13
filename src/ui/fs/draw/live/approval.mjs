@@ -2,7 +2,7 @@
 // Diffs go through ../diff.mjs; when it returns null the whole block returns
 // null so the caller falls back to the React drawing.
 import {createRequire} from 'node:module';
-import {c, width, wrapInk, truncateEnd, roundBox, relPath} from '../primitives.mjs';
+import {c, width, wrapInk, truncateEnd, roundBox, relPath, oneLine} from '../primitives.mjs';
 import {drawDiff} from '../diff.mjs';
 const require = createRequire(import.meta.url);
 const {t} = require('../../../../i18n.js');
@@ -120,7 +120,7 @@ export function drawApproval(s, ctx) {
   rws.push(...warnLines);
   const head = call.kind === 'exec' ? title(call) + t(' コマンド') : title(call);
   const content = [
-    truncateEnd((call.agent && call.agent !== 'main' ? c.accent(t('[エージェント {agent}] ', {agent: call.agent})) : '') + c.yellow(c.bold(head)) + (call.kind === 'exec' ? '' : '  ' + (call.summary || '')), inner),
+    truncateEnd((call.agent && call.agent !== 'main' ? c.accent(t('[エージェント {agent}] ', {agent: call.agent})) : '') + c.yellow(c.bold(head)) + (call.kind === 'exec' ? '' : '  ' + oneLine(call.summary || '')), inner),
     '',
     ...rws,
     '',

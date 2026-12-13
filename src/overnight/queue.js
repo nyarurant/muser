@@ -2,7 +2,7 @@
 // The overnight queue and its small pure helpers (design new-features.md §8).
 // Storage: %LOCALAPPDATA%\muser\overnight\queue.json — {version:1, items:[…]}.
 // An item: {id, prompt, cwd, account?, status, createdAt, startedAt?, endedAt?,
-//   branch?, worktree?, session?, tokens?, agents?, questions: [], note?,
+//   runId?, branch?, worktree?, session?, tokens?, agents?, questions: [], note?,
 //   badge?, error?}. status: queued | running | done | blocked | deferred |
 //   failed | skipped | uncommitted. Records live only on this PC; prompts are the user's own
 //   words for the run and are stored nowhere else, and no secret file content
@@ -60,7 +60,13 @@ function brokenQueueError(opts) {
 const KNOWN_STATUSES = ['queued', 'running', 'done', 'blocked', 'deferred', 'failed', 'skipped', 'uncommitted'];
 function loadQueue(opts = {}) {
   let text;
-  try { text = fs.readFileSync(queueFile(opts), 'utf8'); } catch { return {version: 1, items: []}; }
+  try { text = fs.readFileSync(queueFile(opts), 'utf8'); }
+  catch (e) {
+    // Only a missing file is an empty queue. A temporary read error must
+    // not let updateQueue replace all existing prompts with the new item.
+    if (e.code === 'ENOENT') return {version: 1, items: []};
+    throw e;
+  }
   let q;
   try { q = JSON.parse(text); } catch { throw brokenQueueError(opts); }
   if (!q || !Array.isArray(q.items)) throw brokenQueueError(opts);
@@ -127,6 +133,18 @@ function releaseFileLock(lock) {
     else { try { fs.linkSync(rel, lock); try { fs.unlinkSync(rel); } catch {} } catch { try { fs.unlinkSync(rel); } catch {} } } // a successor's lock: put it back without overwriting a newer one
   } catch {}
 }
+// A stale lock can itself be pinned by a Windows reader. A failed
+// rename must obey the same deadline as an occupied lock, not spin.
+function reclaimLock(lock, token, until) {
+  const grave = lock + '.stale-' + token;
+  try { fs.renameSync(lock, grave); }
+  catch (e) {
+    if (Date.now() > until) throw e;
+    sleepSync(25);
+    return;
+  }
+  try { fs.unlinkSync(grave); } catch {}
+}
 function acquireFileLock(lock, {timeoutMs = 7000} = {}) {
   if (heldLocks.has(lock)) { heldLocks.get(lock).depth++; return () => releaseFileLock(lock); }
   const token = crypto.randomBytes(16).toString('hex');
@@ -147,7 +165,7 @@ function acquireFileLock(lock, {timeoutMs = 7000} = {}) {
         // the queue forever); a pid-less legacy lock after 5 seconds.
         stale = ownerPid > 0 ? (!pidAlive(ownerPid) || age > 15 * 60 * 1000) : age > 5000;
       } catch { if (Date.now() > until) throw queueLockBusyError(); sleepSync(15); continue; }
-      if (stale) { const grave = lock + '.stale-' + token; try { fs.renameSync(lock, grave); } catch { continue; } try { fs.unlinkSync(grave); } catch {} continue; }
+      if (stale) { reclaimLock(lock, token, until); continue; }
       if (Date.now() > until) throw queueLockBusyError();
       sleepSync(15);
     }
@@ -193,10 +211,19 @@ function acquireRunLock(opts = {}) {
     try { const fd = fs.openSync(lock, 'wx'); try { fs.writeSync(fd, content); } finally { fs.closeSync(fd); } break; }
     catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      let ownerPid = 0, age = Infinity;
-      try { ownerPid = Number((fs.readFileSync(lock, 'utf8').split(':')[1] || '').trim()) || 0; age = Date.now() - fs.statSync(lock).mtimeMs; } catch {}
+      let ownerPid, age;
+      try {
+        ownerPid = Number((fs.readFileSync(lock, 'utf8').split(':')[1] || '').trim()) || 0;
+        age = Date.now() - fs.statSync(lock).mtimeMs;
+      } catch (readError) {
+        // An unreadable lock may have a live owner. Never take it as
+        // evidence of a dead or ancient run.
+        if (Date.now() > until) throw readError;
+        sleepSync(25);
+        continue;
+      }
       if (ownerPid > 0 && pidAlive(ownerPid)) throw runLockedError(ownerPid);
-      if (ownerPid > 0 || age > 5000) { const grave = lock + '.stale-' + token; try { fs.renameSync(lock, grave); } catch { continue; } try { fs.unlinkSync(grave); } catch {} continue; }
+      if (ownerPid > 0 || age > 5000) { reclaimLock(lock, token, until); continue; }
       if (Date.now() > until) throw runLockedError(ownerPid);
       sleepSync(25);
     }
@@ -255,20 +282,28 @@ let seq = 0;
 // whole time-based prefix and read as ambiguous.
 function newId(now = Date.now()) { return 'on' + Math.floor(Math.random() * 2176782336).toString(36).padStart(6, '0') + now.toString(36) + (seq++).toString(36); }
 
-function addItem(queue, {prompt, cwd, account = null, runGit}, now = Date.now(), opts = {}) {
+const MAX_PROMPT_CHARS = 4000;
+function addItem(queue, {prompt, cwd, relativeTo, account = null, runGit}, now = Date.now(), opts = {}) {
   // A caller may pass its options in the `now` slot; keep the old
   // addItem(queue, fields, timestamp) shape working either way.
   if (now && typeof now === 'object') { opts = now; now = Date.now(); }
   const text = String(prompt || '').trim();
   if (!text) throw new Error('overnight: a prompt is required');
-  const cwdText = String(cwd || '');
-  const storedPrompt = text.slice(0, 4000);
+  // Unlike a preview this text becomes the actual unattended instruction.
+  // Never run a prefix without its final constraints. Count code points
+  // rather than cutting a surrogate pair at a UTF-16 offset.
+  const chars = [...text];
+  if (chars.length > MAX_PROMPT_CHARS)
+    throw new Error(t('夜間作業に追加しませんでした。頼みを {max} 文字以内に短くしてください（現在 {n} 文字）。', {max: MAX_PROMPT_CHARS, n: chars.length}));
+  // Resolve cwd= against --cd or the chat's own folder once. A later
+  // start may run from a different folder with a same-named repository.
+  const cwdText = cwd ? path.resolve(relativeTo || process.cwd(), String(cwd)) : '';
   // No double registration (wave 11): the same prompt for the same folder
   // already waiting (queued or deferred) would run the same work twice in
   // one night. A finished/failed copy is history and does not block a
   // deliberate re-queue.
-  const dupe = queue.items.find(i => i && (i.status === 'queued' || i.status === 'deferred') && i.prompt === storedPrompt && String(i.cwd || '') === cwdText);
-  if (dupe) throw new Error(t('同じ頼みがすでに積まれているため、二重登録はできません: {prompt}', {prompt: text.slice(0, 120)}));
+  const dupe = queue.items.find(i => i && (i.status === 'queued' || i.status === 'deferred') && i.prompt === text && String(i.cwd || '') === cwdText);
+  if (dupe) throw new Error(t('同じ頼みがすでに積まれているため、二重登録はできません: {prompt}', {prompt: chars.slice(0, 120).join('')}));
   // The folder is checked when the item is QUEUED, not first at run time
   // (wave 11): it must exist and be a git repository, or the night would
   // only discover at 3am that the task can never start.
@@ -278,14 +313,16 @@ function addItem(queue, {prompt, cwd, account = null, runGit}, now = Date.now(),
     try { isRepo = pool.isGitRepo({repoDir: cwdText, ...(gitCheck ? {runGit: gitCheck} : {})}); } catch { isRepo = false; }
     if (!cwdText || !isRepo) throw new Error(t('git リポジトリではないため夜間作業に積めません: {dir}', {dir: cwdText}));
   }
-  const item = {id: newId(now), prompt: storedPrompt, cwd: cwdText, account, status: 'queued', createdAt: now, questions: []};
+  const item = {id: newId(now), prompt: text, cwd: cwdText, account, status: 'queued', createdAt: now, questions: []};
   queue.items.push(item);
   return item;
 }
 // Ids match by prefix, like session ids elsewhere in muser; ambiguous or
 // missing prefixes are reported, never guessed.
 function findItem(queue, ref) {
-  const hits = queue.items.filter(i => i.id === ref || i.id.startsWith(String(ref || '')));
+  // Every ID starts with the empty string, even if only one task remains.
+  if (typeof ref !== 'string' || !ref.trim()) return null;
+  const hits = queue.items.filter(i => i.id.startsWith(ref));
   if (hits.length === 1) return hits[0];
   if (hits.length > 1) { const e = new Error('ambiguous'); e.code = 'ambiguous'; e.hits = hits; throw e; }
   return null;

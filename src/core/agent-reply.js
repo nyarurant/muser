@@ -33,7 +33,7 @@ function combineMessages(list) {
 
 // Only a completed turn with a canonical, ready transcript may reach the executor.
 // Delta notifications trigger the read; polling is a recovery path for a lost subscription.
-function waitForReply({client,sessionId,baseline=new Set(),signal,timeoutMs=600000,pollMs=5000,settleMs=500,reconnectGraceMs=300000,silentMs=30000,stallMs=600000,localBusy=()=>false,segmentIds=null}) {
+function waitForReply({client,sessionId,baseline=new Set(),signal,timeoutMs=600000,pollMs=5000,settleMs=500,reconnectGraceMs=300000,silentMs=30000,stallMs=600000,localBusy=()=>false,segmentIds=null,noUserTurn=false}) {
   let ended=false,checking=false,again=false,accepted=false,expectedReply=null,lost=null,lostSince=null,silentSince=null;
   // No-progress watchdog: the silent-finish check below only covers a chat that
   // ENDS without a reply. A chat whose status sticks at busy, whose history read
@@ -153,7 +153,9 @@ function waitForReply({client,sessionId,baseline=new Set(),signal,timeoutMs=6000
       const newer=parsed.filter(m=>m&&!baseline.has(m.id)).sort((a,b)=>a.seq-b.seq||a.time-b.time);
       const lastUser=newer.map(m=>m.role).lastIndexOf('user');
       const answered=lastUser>=0&&newer.slice(lastUser+1).some(m=>m.role==='assistant'&&m.content);
-      if(status&&!BUSY.has(status)&&!messages.length&&lastUser>=0&&!answered){
+      // noUserTurn: a turn Muse started by itself (agent.js startAmbient) has no message of ours to
+      // answer; the chat going idle with nothing new is its silent end.
+      if(status&&!BUSY.has(status)&&!messages.length&&(noUserTurn||lastUser>=0)&&!answered){
         if(localBusy()){silentSince=null;return;} // a tool of this turn still runs here: Muse is waiting on us
         silentSince??=Date.now();
         if(Date.now()-silentSince>=silentMs)finish(null,{text:'',messageIds:[],silent:true});

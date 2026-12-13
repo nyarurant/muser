@@ -29,7 +29,7 @@ import {c, width, pad, tailText, truncateMiddle, modeLabel, hex, truncateEnd, wr
 import {COMMANDS} from '../../../../ui/controller.mjs';
 const require = createRequire(import.meta.url);
 const {t} = require('../../../../i18n.js');
-const {switchValue} = require('../../../../settings.js');
+const {switchValue, snapshot: settingsSnapshot} = require('../../../../settings.js');
 const {fragmentAt: mentionAt, complete: mentionComplete, listDiag: mentionDiag, loading: mentionLoading} = require('../../../../mentions.js');
 
 const ACCENT = '#b4a0ff', DIM = '#5f5f69', GRAY = '#8c8c96';
@@ -70,7 +70,8 @@ export function drawFooter(s, ctx) {
   const m = state.mode, color = m === 'bypass' ? '#f06e6e' : m === 'plan' ? '#78aaf0' : m === 'auto-edit' ? ACCENT : GRAY;
   const at = mentionAt(text, pos);
   if (at) {
-    const list = mentionComplete(at.fragment, agent.cwd, 10000, () => ctrl.set({}));
+    const onMentionReady = ctrl._onMentionReady || (ctrl._onMentionReady = () => ctrl.set({}));
+    const list = mentionComplete(at.fragment, agent.cwd, 10000, onMentionReady);
     const diag = mentionDiag();
     const diagNote = (diag.error || diag.source === 'walk' || diag.source === 'none')
       ? t('ファイル一覧: {source}{error}', {source: diag.source, error: diag.error ? '（' + diag.error + '）' : ''}) : null;
@@ -112,7 +113,7 @@ export function drawFooter(s, ctx) {
     out.push(dimLine('  ' + keyHint(W)));
     return out.map(trimEnd);
   }
-  if (text.trimStart().startsWith('!')) return [' ' + truncateEnd(c.yellow(t('! シェルモード')) + (W < 44 ? c.faint(' PowerShell') : c.faint(switchValue('bangAutoSend') ? t('   PowerShell で実行 · 終わったら出力を Muse へ') : t('   PowerShell で実行 · 出力は次のメッセージで Muse へ'))), W - 2)].map(trimEnd);
+  if (text.trimStart().startsWith('!')) { const sw = ctx?.switches || settingsSnapshot(); return [' ' + truncateEnd(c.yellow(t('! シェルモード')) + (W < 44 ? c.faint(' PowerShell') : c.faint(switchValue('bangAutoSend', sw) ? t('   PowerShell で実行 · 終わったら出力を Muse へ') : t('   PowerShell で実行 · 出力は次のメッセージで Muse へ'))), W - 2)].map(trimEnd); }
   if (text.startsWith('/') && !text.includes(' ')) {
     const list = COMMANDS.filter(([n]) => n.startsWith(text));
     const sel = ctrl.slashIndex(text, list.length);
@@ -132,17 +133,25 @@ export function drawFooter(s, ctx) {
   }
   // The status lane, element by element (/settings). The lane is cut at its
   // END when the screen is narrow, so what matters most goes FIRST.
+  // Share one config.json snapshot across all footer switches (1 stat instead of 9).
+  const sw = ctx?.switches || settingsSnapshot();
   const lane = [], slotNo = agent.nodeSlot?.slot;
-  if (state.account?.label) lane.push(state.account.label);
-  if (state.accountReserved) lane.push(t('→ {label} に切替予定', {label: state.accountReserved}));
-  if (switchValue('footerUsage') && state.plan?.percentUsed != null) lane.push(t('週 {n}%', {n: state.plan.percentUsed}));
-  if (switchValue('footerDevice')) lane.push(agent.constructor?.DEVICE + (switchValue('footerSlot') && slotNo ? ' ' + t('窓 {n}', {n: slotNo}) : ''));
-  else if (switchValue('footerSlot') && slotNo) lane.push(t('窓 {n}', {n: slotNo}));
-  if (switchValue('footerCwd') && agent.cwd) lane.push(path.basename(agent.cwd));
-  if (switchValue('footerName')) lane.push(ctrl.museName);
-  if (switchValue('footerSession') && agent.session?.turns && agent.client?.status !== 'demo') lane.push(agent.session.id.slice(0, 8));
-  if (switchValue('footerVersion')) lane.push('v' + ctrl.version);
-  if (switchValue('footerClock')) { const d = new Date(); lane.push(d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0')); }
+  // On a local model (/model): its name and context use in place of the account and weekly plan.
+  if (state.provider) {
+    lane.push(state.provider.label);
+    if (switchValue('footerUsage', sw) && state.context?.limit) lane.push(require('../../../../providers.js').contextText(state.context));
+  } else {
+    if (state.account?.label) lane.push(state.account.label);
+    if (state.accountReserved) lane.push(t('→ {label} に切替予定', {label: state.accountReserved}));
+    if (switchValue('footerUsage', sw) && state.plan?.percentUsed != null) lane.push(t('週 {n}%', {n: state.plan.percentUsed}));
+  }
+  if (switchValue('footerDevice', sw)) lane.push(agent.constructor?.DEVICE + (switchValue('footerSlot', sw) && slotNo ? ' ' + t('窓 {n}', {n: slotNo}) : ''));
+  else if (switchValue('footerSlot', sw) && slotNo) lane.push(t('窓 {n}', {n: slotNo}));
+  if (switchValue('footerCwd', sw) && agent.cwd) lane.push(path.basename(agent.cwd));
+  if (switchValue('footerName', sw)) lane.push(ctrl.museName);
+  if (switchValue('footerSession', sw) && agent.session?.turns && agent.client?.status !== 'demo') lane.push(agent.session.id.slice(0, 8));
+  if (switchValue('footerVersion', sw)) lane.push('v' + ctrl.version);
+  if (switchValue('footerClock', sw)) { const d = new Date(); lane.push(d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0')); }
   const modeText = (m === 'default' ? '' : '⏵⏵ ') + modeLabel(m), hint = t('   shift+tab で切替');
   const running = (state.shells || []).filter(x => x.running).length;
   // The right side is built from named segments so the status dot can be

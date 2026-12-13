@@ -116,7 +116,12 @@ function canonical(p) {
 // file missed each other. Normalising the resolved string, right before
 // it is folded and lowercased, makes both spellings one key.
 const norm = p => canonical(p).normalize('NFC').replace(/\//g, '\\').toLowerCase();
+const GIT_CACHE_MAX = 256;
 const gitCache = new Map();
+function gitCacheSet(key, entry) {
+  if (gitCache.size >= GIT_CACHE_MAX && !gitCache.has(key)) gitCache.delete(gitCache.keys().next().value);
+  gitCache.set(key, entry);
+}
 function ancestorsOf(dir) {
   const out = [];
   let d = path.resolve(dir);
@@ -148,7 +153,7 @@ function gitInfo(dir) {
       }
     }
   } catch {}
-  gitCache.set(key, {info});
+  gitCacheSet(key, {info});
   return info;
 }
 function clearGitCache() { gitCache.clear(); }
@@ -298,26 +303,31 @@ function mergedPeers(opts = {}) {
   // An explicit base isolates the whole store: the window and exec state then
   // comes from the same root (base is <root>/tell), never from the real home.
   const root = opts.base ? path.dirname(baseDir(opts)) : null;
-  try {
-    const winFolder = opts.windowsFolder || (root ? path.join(root, 'windows') : undefined);
-    for (const w of require('./window-status').readAll(winFolder ? {folder: winFolder} : {})) {
-      if (!w.session?.id) continue;
-      const doing = (w.todos || []).find(x => x.status === 'in_progress');
-      add({pid: w.pid, sessionId: w.session.id, name: w.session.title || null, cwd: w.cwd || null, title: w.session.title || null, todoCurrent: doing ? doing.content : null, activity: w.activity || 'idle', files: [], startedAt: w.startedAt || null, updatedAt: w.updatedAt || null, source: 'window'});
-    }
-  } catch {}
-  try {
-    const es = require('./exec-status');
-    let names = [];
-    const execFolder = opts.execFolder || (root ? path.join(root, 'exec') : es.dir());
-    try { names = fs.readdirSync(execFolder).filter(n => /^\d{8}-\d{6}-\d+\.json$/.test(n)); } catch {}
-    for (const n of names) {
-      try { const v = es.read(path.join(execFolder, n)); if (es.verdict(v, opts) !== 'running' || !v.session) continue;
-        const doing = (v.todos || []).find(x => x.status === 'in_progress');
-        add({pid: v.pid, sessionId: v.session, name: null, cwd: v.cwd || null, title: cut(String(v.prompt || '').split('\n')[0], 120) || null, todoCurrent: doing ? doing.content : null, activity: 'working', files: [], startedAt: v.startedAt || null, updatedAt: v.updatedAt || null, source: 'exec'});
-      } catch {}
-    }
-  } catch {}
+  if (opts.includeWindows !== false) {
+    try {
+      const winFolder = opts.windowsFolder || (root ? path.join(root, 'windows') : undefined);
+      for (const w of require('./window-status').readAll(winFolder ? {folder: winFolder} : {})) {
+        if (!w.session?.id) continue;
+        const doing = (w.todos || []).find(x => x.status === 'in_progress');
+        add({pid: w.pid, sessionId: w.session.id, name: w.session.title || null, cwd: w.cwd || null, title: w.session.title || null, todoCurrent: doing ? doing.content : null, activity: w.activity || 'idle', files: [], startedAt: w.startedAt || null, updatedAt: w.updatedAt || null, source: 'window'});
+      }
+    } catch {}
+  }
+  if (opts.includeExec !== false) {
+    try {
+      const es = require('./exec-status');
+      let names = [];
+      const execFolder = opts.execFolder || (root ? path.join(root, 'exec') : es.dir());
+      try { names = fs.readdirSync(execFolder).filter(n => /^\d{8}-\d{6}-\d+\.json$/.test(n)); } catch {}
+      const readExec = typeof es.readCached === 'function' ? es.readCached : es.read;
+      for (const n of names) {
+        try { const v = readExec(path.join(execFolder, n)); if (es.verdict(v, opts) !== 'running' || !v.session) continue;
+          const doing = (v.todos || []).find(x => x.status === 'in_progress');
+          add({pid: v.pid, sessionId: v.session, name: null, cwd: v.cwd || null, title: cut(String(v.prompt || '').split('\n')[0], 120) || null, todoCurrent: doing ? doing.content : null, activity: 'working', files: [], startedAt: v.startedAt || null, updatedAt: v.updatedAt || null, source: 'exec'});
+        } catch {}
+      }
+    } catch {}
+  }
   return [...bySession.values()].sort((a, b) => String(a.startedAt || '').localeCompare(String(b.startedAt || '')));
 }
 function listPeers(opts = {}) { if (opts.prune !== false) prunePeers(opts); return mergedPeers(opts); }
@@ -345,7 +355,9 @@ function conflictsFor(file, selfSessionId, opts = {}) {
   // suspended laptop) still owns its files. The prune horizon (STALE_MS * 10,
   // pid alive) is the window; a crashed peer's pid is gone, so this does not
   // resurrect dead claims.
-  return listPeers({...opts, staleMs: STALE_MS * 10}).filter(p => p.sessionId !== selfSessionId && claimFiles(p.files, p.cwd).some(f => f.key === fk.key)).map(p => ({peer: p, file: fk}));
+  // Window and exec records always carry files: [], so skip scanning those
+  // folders on every edit conflict check; livePeer() still filters dead peers.
+  return listPeers({...opts, prune: false, includeWindows: false, includeExec: false, staleMs: STALE_MS * 10}).filter(p => p.sessionId !== selfSessionId && claimFiles(p.files, p.cwd).some(f => f.key === fk.key)).map(p => ({peer: p, file: fk}));
 }
 
 // ---- this conversation's own peer record ----
@@ -510,7 +522,29 @@ function deliveredInWindow(sessionId, opts, now) {
 // message was delivered twice and noted twice in .rate. A drain that
 // cannot get the lock delivers nothing this tick — the messages stay in
 // the inbox for the next one — instead of duplicating them.
+// Fast idle check: an empty inbox (no .jsonl and no stranded .drain-* aside)
+// skips acquiring the mkdir/rmdir directory lock completely. Keyed by inbox
+// file path -> last inboxDir bigint stat stamp where no aside existed for it.
+const EMPTY_INBOX_MAX = 256;
+const emptyInboxStamp = new Map();
+function inboxDirStamp(dir) {
+  try { const st = fs.statSync(dir, {bigint: true}); return st.ino + ':' + st.mtimeNs + ':' + st.ctimeNs; }
+  catch { return null; }
+}
 function drainInbox(sessionId, opts = {}) {
+  const file = inboxFile(sessionId, opts);
+  const dir = path.dirname(file);
+  const dStamp = inboxDirStamp(dir);
+  if (dStamp === null) return []; // inbox folder does not exist yet
+  if (!fs.existsSync(file)) {
+    if (emptyInboxStamp.get(file) === dStamp) return [];
+    if (asideFiles(sessionId, opts, 5000).length === 0) {
+      if (emptyInboxStamp.size >= EMPTY_INBOX_MAX && !emptyInboxStamp.has(file)) emptyInboxStamp.delete(emptyInboxStamp.keys().next().value);
+      emptyInboxStamp.set(file, dStamp);
+      return [];
+    }
+  }
+  emptyInboxStamp.delete(file);
   const out = withInboxLock(sessionId, opts, () => drainInboxLocked(sessionId, opts));
   return Array.isArray(out) ? out : [];
 }
@@ -525,6 +559,11 @@ function drainInboxLocked(sessionId, opts = {}) {
   let mainAside = null;
   try { fs.renameSync(file, aside); mainAside = aside; } catch {}
   if (mainAside) { try { candidates.push(...parseInbox(fs.readFileSync(mainAside, 'utf8'))); } catch {} }
+  if (!candidates.length) {
+    for (const f of asides) { try { fs.unlinkSync(f); } catch {} }
+    if (mainAside) { try { fs.unlinkSync(mainAside); } catch {} }
+    return [];
+  }
   // The receiver re-checks what send() promises, because the inbox file can
   // be written directly, without send() ever running: at most RECEIVE_PER_MIN
   // deliveries in a minute, and no body over MAX_TEXT. Messages over the
@@ -738,7 +777,8 @@ function removeDeliveredLocked(sessionId, messages, opts = {}) {
     else { try { fs.unlinkSync(f); } catch {} }
   } catch {}
 }
-function sleepSync(ms) { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { const end = Date.now() + ms; while (Date.now() < end) {} } }
+const WAIT_CELL = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+function sleepSync(ms) { try { if (WAIT_CELL) Atomics.wait(WAIT_CELL, 0, 0, ms); else throw 0; } catch { const end = Date.now() + ms; while (Date.now() < end) {} } }
 // Locks this process already holds (wave 18): the mkdir lock is not
 // re-entrant, but drain -> noteDelivered and requeue -> removeDelivered
 // nest by design, and every step here is synchronous, so a nested call

@@ -180,18 +180,20 @@ function clackUi({onCancel} = {}) {
 // Returns once web login and device registration are both in place.
 // needDevice may be a function: it is asked again AFTER the login step, because
 // the login can change whose device registration is in place (recovery scan).
-async function onboard({needLogin, needDevice, login, register, again = false, ui}) {
+// deviceCheckOnly (a function): the pair is only to be checked after the login, not known
+// broken, so the screen does not announce a re-registration it may not do.
+async function onboard({needLogin, needDevice, login, register, again = false, deviceCheckOnly = () => false, ui}) {
   const deviceWanted = () => typeof needDevice === 'function' ? !!needDevice() : !!needDevice;
   let deviceNow = deviceWanted();
   if (!needLogin && !deviceNow) return;
   header(stepsFor(needLogin, deviceNow));
   // A PC that was set up before is redoing a step (a lapsed login, a device unlinked on
   // muse.ai), not meeting muser for the first time.
-  if (again) p.intro(gradient(t(' おかえりなさい ')) + c.gray(needLogin && deviceNow ? t(' ログインと端末の登録をやり直します') : needLogin ? t(' ログインをやり直します') : t(' 端末の登録をやり直します')));
+  if (again) p.intro(gradient(t(' おかえりなさい ')) + c.gray(needLogin && deviceNow && !deviceCheckOnly() ? t(' ログインと端末の登録をやり直します') : needLogin ? t(' ログインをやり直します') : t(' 端末の登録をやり直します')));
   else p.intro(gradient(t(' はじめまして ')) + c.gray(t(' 最初の準備をします（1回だけ）')));
   if (needLogin) {
     p.log.step(c.bold(t('muse.ai にログイン')));
-    p.log.message(t('Edge の小さい窓が開きます。Muse（Meta アカウント）でログインしてください。') + '\n' + c.faint(t('パスワードは muser には渡りません。完了すると窓は自動で閉じます。')));
+    p.log.message(t('Edge の小さい窓が開きます。Muse（Meta アカウント）でログインしてください。') + '\n' + c.faint(t('パスワードは muser には渡りません。ログインに入れたメールアドレス（または電話番号）だけを、この PC の登録コードの宛先として暗号化して覚えます。完了すると窓は自動で閉じます。')));
     const s = p.spinner(); const unguard = guardSpinner(s); s.start(t('ログインを待っています'));
     try { await login(msg => s.message(msg)); s.stop(t('ログインしました')); }
     catch (e) { s.stop(c.red(errText(e)), 2); throw e; }
@@ -203,8 +205,9 @@ async function onboard({needLogin, needDevice, login, register, again = false, u
     p.log.message(t('Muse がこの PC でファイルを読んだりコマンドを動かしたりするための登録です。') + '\n' + c.faint(t('Muse の 設定 › デバイス に「{host} CLI (muser)」として出ます。', {host: require('node:os').hostname()})));
     // A caller outside the terminal (the GUI serve's SetupFlow) can drive
     // the registration through its own ui; with none given, clack as before.
-    await register(ui || clackUi());
-    p.log.success(t('登録しました'));
+    const auth = await register(ui || clackUi());
+    // pcLogin found the pair alive and said so ("この PC は登録済みです。"): nothing was registered.
+    if (!auth?.alreadyRegistered) p.log.success(t('登録しました'));
   }
   p.outro(c.green(t('準備完了')) + c.gray(t('  muser を起動します')));
 }

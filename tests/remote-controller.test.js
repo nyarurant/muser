@@ -170,7 +170,8 @@ test('/exit and /reload are local (never forwarded); /clear forwards and bumps c
   const clears = ctrl.get().clearCount;
   await ctrl.submit('/clear');
   assert.equal(ctrl.get().clearCount, clears + 1);
-  assert.deepEqual(client.posts('/api/s/sess-1/send').at(-1).body, {text: '/clear'});
+  // A terminal window says it draws slash-command panels (src/ui/panel.mjs).
+  assert.deepEqual(client.posts('/api/s/sess-1/send').at(-1).body, {text: '/clear', panels: true});
 });
 
 test('send: a plain message posts its text and attachments, then clears the attachments', async () => {

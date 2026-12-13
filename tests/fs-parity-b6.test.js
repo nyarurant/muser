@@ -354,6 +354,7 @@ const td = (content, status) => ({content, status});
 const todosBase = {text: '', pos: 0, mode: 'default', deviceOk: true};
 const todosCases = [
   {name: 'todos: 1 pending', todos: [td('買い物に行く', 'pending')]},
+  {name: 'todos: null slot in live rows', todos: [null, td('次の項目', 'in_progress')]},
   {name: 'todos: 1 in_progress', todos: [td('設計書を書く', 'in_progress')]},
   {name: 'todos: mixed 3', todos: [td('買い物に行く', 'pending'), td('設計書を書く', 'in_progress'), td('掃除をする', 'completed')]},
   {name: 'todos: exactly 8', todos: Array.from({length: 8}, (_, i) => td('タスク ' + (i + 1), i % 3 === 0 ? 'completed' : i % 3 === 1 ? 'in_progress' : 'pending'))},

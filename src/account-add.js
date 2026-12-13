@@ -15,7 +15,7 @@ const {t} = require('./i18n');
 // the original failure, not that TypeError (c13 #15).
 const attach = (e, key, value) => { try { e[key] = value; } catch {} };
 
-async function addAccount(label, {ui, log = () => {}, deps = {}} = {}) {
+async function addAccount(label, {ui, log = () => {}, deps = {}, direct = false, contact, codeProvider} = {}) {
   const accounts = deps.accounts || require('./accounts');
   const a = accounts.add(label); // throws on a blank or duplicate name
   const files = accounts.filesFor(a.id);
@@ -29,11 +29,20 @@ async function addAccount(label, {ui, log = () => {}, deps = {}} = {}) {
     const store = deps.store || require('./secure-store');
     try { store.preload([files.web, files.device, files.session]); } catch {}
     const web = deps.web || require('./web');
-    const login = deps.login || (opts => require('./login').login(opts));
-    await login({log, profile: files.browser, jarFile: files.web});
+    if (direct) {
+      // Windowless login by requests only (src/direct-login.js): no Edge window.
+      const directLogin = deps.directLogin || (opts => require('./direct-login').directLogin(opts));
+      await directLogin({ui, log, jarFile: files.web, contact, codeProvider});
+    } else {
+      const login = deps.login || (opts => require('./login').login(opts));
+      await login({log, profile: files.browser, jarFile: files.web});
+    }
     loginLanded = true;
     const {pcLogin} = deps.pcLogin ? {pcLogin: deps.pcLogin} : require('./pc-login');
-    await pcLogin(web.createWeb(web.loadJar(files.web), {file: files.web}), ui, {file: files.device});
+    await pcLogin(web.createWeb(web.loadJar(files.web), {file: files.web}), ui, {file: files.device, profile: files.browser});
+    // keepWebLogin re-takes a dropped web login: through the Edge profile when
+    // there is one, otherwise (a direct account) by asking for a fresh code.
+    await require('./login').keepWebLogin(files, {ui}); // the registration may have dropped the web login (2026-12-11) 
   } catch (e) {
     if (!loginLanded) {
       // The rollback outcome travels with the error instead of being swallowed: a remove
@@ -65,4 +74,31 @@ async function addAccount(label, {ui, log = () => {}, deps = {}} = {}) {
   return {account: a, same, ...(sameCheckFailed ? {sameCheckFailed: true} : {})};
 }
 
-module.exports = {addAccount};
+// Finishing an account that exists but cannot be used yet: its login is missing or has
+// lapsed (`login: true` forces the Edge login), or this PC is not registered for it. The
+// same steps as addAccount after the name, so a window (the TUI, the GUI) can repair an
+// account in place instead of pointing at `muser login --account` / `muser pc-login`.
+async function repairAccount(id, {ui, log = () => {}, deps = {}, login: forceLogin = false} = {}) {
+  const accounts = deps.accounts || require('./accounts');
+  const a = accounts.get(id);
+  if (!a) throw new Error(t('アカウントが見つかりません: {id}', {id}));
+  const files = accounts.filesFor(a.id);
+  const store = deps.store || require('./secure-store');
+  try { store.preload([files.web, files.device, files.session]); } catch {}
+  const web = deps.web || require('./web');
+  let loggedIn = false, registered = false;
+  if (forceLogin || !accounts.hasLogin(a.id)) {
+    const login = deps.login || (opts => require('./login').login(opts));
+    await login({log, profile: files.browser, jarFile: files.web});
+    loggedIn = true;
+  }
+  if (!accounts.hasDevice(a.id)) {
+    const {pcLogin} = deps.pcLogin ? {pcLogin: deps.pcLogin} : require('./pc-login');
+    await pcLogin(web.createWeb(web.loadJar(files.web), {file: files.web}), ui, {file: files.device, profile: files.browser});
+    await (deps.keepWebLogin || require('./login').keepWebLogin)(files, {ui});
+    registered = true;
+  }
+  return {account: a, loggedIn, registered};
+}
+
+module.exports = {addAccount, repairAccount};

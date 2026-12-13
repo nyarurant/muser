@@ -164,6 +164,49 @@ test('c8#8: up/down move the caret between lines of a multi-line draft, keeping 
   ctrl.stop();
 });
 
+test('composer history: arrows can leave a recalled multiline prompt in either direction without losing edits', async () => {
+  const {RemoteController} = await import('../src/ui/remote-controller.mjs');
+  const client = stub();
+  const ctrl = new RemoteController({client, sessionId: 's', version: 't'});
+  const up = () => ctrl.key('', {upArrow: true}), down = () => ctrl.key('', {downArrow: true});
+  ctrl.history = ['older', 'one\ntwo'];
+  ctrl.setText('my draft');
+  up();
+  ctrl.insert('!');
+  up();
+  assert.equal(ctrl.get().pos, 3, 'the first arrow still moves inside the prompt');
+  up();
+  assert.equal(ctrl.get().text, 'older');
+  ctrl.insert('?');
+  down();
+  assert.equal(ctrl.get().text, 'one\ntwo!');
+  down();
+  assert.equal(ctrl.get().text, 'my draft');
+  up(); up(); up();
+  assert.equal(ctrl.get().text, 'older?');
+  assert.deepEqual(ctrl.history, ['older', 'one\ntwo']);
+  assert.deepEqual(client.requests, []);
+});
+
+test('composer history: a leading blank line is reachable and a fresh multiline draft stays put', async () => {
+  const {RemoteController} = await import('../src/ui/remote-controller.mjs');
+  const client = stub();
+  const ctrl = new RemoteController({client, sessionId: 's', version: 't'});
+  const up = () => ctrl.key('', {upArrow: true}), down = () => ctrl.key('', {downArrow: true});
+  ctrl.history = ['older', '\ntwo'];
+  ctrl.setText('draft\ntext', 0);
+  up();
+  assert.equal(ctrl.get().text, 'draft\ntext');
+  ctrl.setText('');
+  up(); up();
+  assert.equal(ctrl.get().pos, 0);
+  up();
+  assert.equal(ctrl.get().text, 'older');
+  down(); down();
+  assert.equal(ctrl.get().text, '');
+  assert.deepEqual(client.requests, []);
+});
+
 test('c8#9: backspace/delete/caret move by grapheme cluster, not code point', async () => {
   const {ctrl} = await started();
   const fam = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}'; // family ZWJ emoji, one cluster

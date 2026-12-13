@@ -5,8 +5,19 @@
 const {spawn, spawnSync} = require('node:child_process');
 const {EventEmitter} = require('node:events');
 const {frames} = require('./tui/term');
+const {t} = require('./i18n');
 
 const MAX_BUFFER = 1024 * 1024, MAX_SHELLS = 8, KEEP_FINISHED = 8;
+// After the main process exits, its stdio pipes normally close at once. A grandchild the
+// command spawned (a daemon, a browser) can inherit those pipes and hold them open long
+// after the work is done, and Node's 'close' waits for every pipe to close — so completion
+// is decided on 'exit' instead: 'close' gets this long to arrive (draining the last
+// output), then the pipes are cut loose and the shell is finished with the exit code.
+// The grandchild itself is never killed for this. (Designed and proven on the bg-done
+// branch in 2026-11, ported here 2026-11-10 after a live case: a submit script's shell
+// stayed 'running' for the full 15-minute Focus wait although its process was gone.)
+const EXIT_GRACE_MS = 2000;
+const leftoverNote = () => t('終了後も{name}などのプロセスが残っています（出力の口を握ったまま）', {name: t('孫プロセス')});
 
 // Windows PowerShell 5.1 reads and writes files in the ANSI code page by default (Shift-JIS on a
 // Japanese Windows): Get-Content of a UTF-8 file, written back, double-encodes it ("—" became
@@ -153,15 +164,38 @@ class Shells extends EventEmitter {
     // 'stopped' (it still reports — stopping is news too), exit 0 is 'completed', else 'failed'.
     // done() is idempotent: a spawn failure emits both 'error' and 'close', and the completion
     // notification / auto-resume must fire once, with the first verdict kept.
-    let finished = false;
-    const done = code => { if (finished) return; finished = true; Object.assign(s, {running: false, exit: code, ended: Date.now(), stopping: false}); emitChange(); safeEmit(this, 'finished', {...this.snapshot(s), status: s.stopped ? 'stopped' : code === 0 ? 'completed' : 'failed'}); this.evictFinished(); };
+    let finished = false, exited = false, exitCode = null, graceTimer = null;
+    const done = code => { if (finished) return; finished = true; if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; } Object.assign(s, {running: false, exit: code, ended: Date.now(), stopping: false}); emitChange(); safeEmit(this, 'finished', {...this.snapshot(s), status: s.stopped ? 'stopped' : code === 0 ? 'completed' : 'failed'}); this.evictFinished(); };
     // A stdio socket error (the long-cwd ENOTCONN above) is a failed launch,
     // reported in the buffer and through done() like a child 'error' — never
     // left unhandled to take the host down. Guarded once: stdout and stderr
     // can both raise it for the same failure.
     let stdioFailed = false;
     guardStdio(child, e => { if (stdioFailed) return; stdioFailed = true; add('[error] ' + (e?.message || e) + '\n'); done(-1); });
-    child.on('close', done);
+    // The main process has exited but 'close' has not come within the grace: something it
+    // spawned still holds the pipes. Cut our side loose (the holders are NOT killed — a
+    // daemon may be useful) and finish with the exit code, saying so in the output.
+    const finishAfterExit = () => {
+      graceTimer = null;
+      if (finished) return;
+      // A shell the user stopped on purpose is not a leftover: its pipes lagging behind
+      // the kill is the kill itself, so finish quietly with the stopped verdict.
+      if (s.stopped) { done(exitCode ?? -1); return; }
+      s.leftover = true;
+      add(leftoverNote() + '\n');
+      try { child.stdout.removeListener('data', add); } catch {}
+      try { child.stderr.removeListener('data', add); } catch {}
+      try { child.stdout.destroy(); } catch {}
+      try { child.stderr.destroy(); } catch {}
+      try { child.unref?.(); } catch {}
+      done(exitCode ?? -1);
+    };
+    const onExit = code => { if (finished || exited) return; exited = true; if (typeof code === 'number') exitCode = code; graceTimer = setTimeout(finishAfterExit, EXIT_GRACE_MS); graceTimer.unref?.(); };
+    child.on('exit', onExit);
+    // Adopted children (a foreground run moved to the background) can have exited BEFORE
+    // track() attached: their 'exit' will never fire again, so start from exitCode.
+    if (typeof child.exitCode === 'number') onExit(child.exitCode);
+    child.on('close', code => done(typeof code === 'number' ? code : exitCode));
     child.on('error', e => { add('[error] ' + e.message + '\n'); done(-1); });
     this.list.set(id, s);
     lastChange = Date.now();
@@ -197,7 +231,7 @@ class Shells extends EventEmitter {
     const shownEnd = start + shown.length;
     s.reads.set(callerId, shownEnd);
     if (callerId === 'main') s.read = shownEnd;
-    return {id: s.id, running: s.running, exit_code: s.exit, output: shown, ...(text.length > maxChars || start > requested ? {truncated: true} : {}), next_offset: shownEnd};
+    return {id: s.id, running: s.running, exit_code: s.exit, output: shown, ...(s.leftover ? {leftover: true} : {}), ...(text.length > maxChars || start > requested ? {truncated: true} : {}), next_offset: shownEnd};
   }
   // `stopped` is set only when the kill actually landed: marking it before taskkill ran made
   // a shell whose pid was already gone report 'stopped' instead of 'failed'.
@@ -225,7 +259,7 @@ class Shells extends EventEmitter {
     }
     return Promise.all(jobs);
   }
-  snapshot(s) { return {id: s.id, title: s.title, command: s.command, shell: s.shell, running: s.running, ...(s.stopping ? {stopping: true} : {}), exit: s.exit, started: s.started, ended: s.ended, tail: frames(s.out.slice(-8000)).trimEnd().split('\n').slice(-3)}; }
+  snapshot(s) { return {id: s.id, title: s.title, command: s.command, shell: s.shell, running: s.running, ...(s.stopping ? {stopping: true} : {}), exit: s.exit, ...(s.leftover ? {leftover: true} : {}), started: s.started, ended: s.ended, tail: frames(s.out.slice(-8000)).trimEnd().split('\n').slice(-3)}; }
   all() { return [...this.list.values()].map(s => this.snapshot(s)); }
 }
 
@@ -247,7 +281,7 @@ function runOnce(command, {shell, cwd, timeout = DEFAULT_TIMEOUT, signal, onOutp
   // waiting out the whole timeout with no output (2026-11-01: 120 s of nothing).
   try { child.stdin.end(); } catch {}
   return new Promise(resolve => {
-    let stdout = '', stderr = '', combined = '', killed = '', done = false, timer = null, forceTimer = null, adoptFailure = '';
+    let stdout = '', stderr = '', combined = '', killed = '', done = false, timer = null, forceTimer = null, adoptFailure = '', graceTimer = null, exited = false, exitCode = null;
     const onAbort = () => kill('cancelled');
     // `combined` keeps stdout and stderr interleaved in arrival order: an adopted shell seeded
     // with stdout + stderr concatenated lost the chronology of the two streams.
@@ -262,6 +296,7 @@ function runOnce(command, {shell, cwd, timeout = DEFAULT_TIMEOUT, signal, onOutp
       if (done) return; done = true;
       if (timer) clearTimeout(timer);
       if (forceTimer) clearTimeout(forceTimer);
+      if (graceTimer) clearTimeout(graceTimer);
       try { signal?.removeEventListener('abort', onAbort); } catch {}
       // Detach our readers: a run resolved by the force timer may still be alive (a grandchild
       // holding the pipe open), and its late output must not keep streaming into a result the
@@ -309,7 +344,28 @@ function runOnce(command, {shell, cwd, timeout = DEFAULT_TIMEOUT, signal, onOutp
     // launch that fails at the socket — the >260-char cwd ENOTCONN — resolves
     // here as a verbal error result instead of crashing the host process.
     guardStdio(child, e => finish({code: -1, stdout, stderr: stderr || e.message, killed, ...(adoptFailure ? {adopt_failed: adoptFailure} : {})}));
-    child.on('close', code => finish({code, stdout, stderr, killed, ...(adoptFailure ? {adopt_failed: adoptFailure} : {})}));
+    // The same grandchild problem as the background shells: the main process can be done
+    // while a daemon it spawned holds the pipes, so 'close' never comes — the run used to
+    // sit until its timeout and then report itself killed. On 'exit', give 'close' the
+    // grace to drain, then resolve with the exit code and a note in stderr. A run that is
+    // being killed / adopted keeps its existing paths: `killed` is set there, and the
+    // force timer (or the shells tracker, after adoption) owns the verdict.
+    child.on('exit', code => {
+      if (done || exited) return; exited = true; if (typeof code === 'number') exitCode = code;
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        if (done || killed) return;
+        const note = leftoverNote() + '\n';
+        stderr += note; combined += note; notify(note);
+        try { child.stdout.removeListener('data', onStdout); child.stderr.removeListener('data', onStderr); } catch {}
+        try { child.stdout.destroy(); } catch {}
+        try { child.stderr.destroy(); } catch {}
+        try { child.unref?.(); } catch {}
+        finish({code: exitCode ?? -1, stdout, stderr, killed, leftover: true, ...(adoptFailure ? {adopt_failed: adoptFailure} : {})});
+      }, EXIT_GRACE_MS);
+      graceTimer.unref?.();
+    });
+    child.on('close', code => finish({code: typeof code === 'number' ? code : exitCode, stdout, stderr, killed, ...(adoptFailure ? {adopt_failed: adoptFailure} : {})}));
     child.on('error', e => finish({code: -1, stdout, stderr: stderr || e.message, killed, ...(adoptFailure ? {adopt_failed: adoptFailure} : {})}));
   });
 }

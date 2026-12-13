@@ -31,6 +31,23 @@ export function highlight(line, c0, c1) {
   for (const c of cellsOf(strip(line))) (c.col < c0 ? (before += c.g) : c.col < c1 ? (mid += c.g) : (after += c.g));
   return before + (mid ? '\x1b[7m' + mid + '\x1b[27m' : '') + after;
 }
+const wordSegmenter = new Intl.Segmenter(undefined, {granularity: 'word'});
+export function clickRange(line, col, wholeLine = false) {
+  const plain = strip(line), cells = cellsOf(plain);
+  if (!cells.length) return null;
+  if (wholeLine) return [0, cells.at(-1).col];
+  let offset = 0;
+  const indexed = cells.map(c => { const result = {...c, offset}; offset += c.g.length; return result; });
+  const hit = indexed.find(c => col >= c.col && col < c.col + c.w);
+  if (!hit) return null;
+  for (const word of wordSegmenter.segment(plain)) {
+    const end = word.index + word.segment.length;
+    if (hit.offset < word.index || hit.offset >= end) continue;
+    const picked = indexed.filter(c => c.offset >= word.index && c.offset < end);
+    return [picked[0].col, picked.at(-1).col];
+  }
+  return null;
+}
 const cmp = (a, b) => a.idx - b.idx || a.off - b.off;
 // a, b: {ref: {idx, off}, col}. Returns them in reading order.
 export function ordered(a, b) { const d = cmp(a.ref, b.ref); return d < 0 || (d === 0 && a.col <= b.col) ? [a, b] : [b, a]; }

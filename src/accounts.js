@@ -43,15 +43,35 @@ function parseRegistry(v) {
   for (const k of Object.keys(v)) if (k !== 'accounts' && k !== 'activeId') extra[k] = v[k];
   return {accounts: valid, activeId: typeof v.activeId === 'string' ? v.activeId : null, _preservedInvalid: invalid, _preservedExtra: extra};
 }
+const REG_WAIT_CELL = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+let regCacheFile = null, regCacheStamp = null;
+function statStampBig(p) {
+  try { const st = fs.statSync(p, {bigint: true}); return st.ino + ':' + st.size + ':' + st.mtimeNs + ':' + st.ctimeNs; }
+  catch (e) { return e?.code === 'ENOENT' ? 'ENOENT' : null; }
+}
+function cloneRegistry(r) {
+  return {
+    accounts: r.accounts.map(a => ({...a})),
+    activeId: r.activeId,
+    _preservedInvalid: r._preservedInvalid.length ? structuredClone(r._preservedInvalid) : [],
+    _preservedExtra: Object.keys(r._preservedExtra).length ? structuredClone(r._preservedExtra) : {},
+  };
+}
 function emptyRegistry() { return {accounts: [], activeId: null, _preservedInvalid: [], _preservedExtra: {}}; }
 function readRegistry({strict = false} = {}) {
+  const f = registryFile();
+  if (!strict) {
+    const st = statStampBig(f);
+    if (st === 'ENOENT') { regCacheFile = f; regCacheStamp = 'ENOENT'; return emptyRegistry(); }
+    if (st && lastGood && regCacheFile === f && regCacheStamp === st) return cloneRegistry(lastGood);
+  }
   for (let i = 0; ; i++) {
     let raw;
-    try { raw = fs.readFileSync(registryFile(), 'utf8'); }
+    try { raw = fs.readFileSync(f, 'utf8'); }
     catch (e) {
-      if (e?.code === 'ENOENT') return emptyRegistry();
-      if (i < 5 && ['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (i + 1)); continue; }
-      if (!strict && lastGood) return structuredClone(lastGood);
+      if (e?.code === 'ENOENT') { regCacheFile = f; regCacheStamp = 'ENOENT'; return emptyRegistry(); }
+      if (i < 5 && ['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) { try { if (REG_WAIT_CELL) Atomics.wait(REG_WAIT_CELL, 0, 0, 20 * (i + 1)); } catch {} continue; }
+      if (!strict && lastGood) return cloneRegistry(lastGood);
       // First audit #20: with no last good registry to fall back to, an unreadable file is NOT
       // an empty registry. Returning empty made a fresh window silently run on the default
       // account and report real account names as not found, so surface the failure instead.
@@ -61,7 +81,9 @@ function readRegistry({strict = false} = {}) {
       const v = JSON.parse(raw);
       if (v && typeof v === 'object' && Array.isArray(v.accounts)) {
         lastGood = parseRegistry(v);
-        return structuredClone(lastGood);
+        regCacheFile = f;
+        regCacheStamp = statStampBig(f);
+        return cloneRegistry(lastGood);
       }
     } catch {}
     // Not a registry (a hand edit gone wrong): a change must not replace it with an empty one,
@@ -69,8 +91,8 @@ function readRegistry({strict = false} = {}) {
     // one — a window that took corrupt for empty silently ran on the default account and
     // reported real account names as not found (audit #39). With no good read yet, the first
     // audit's #20 applies: throw, naming the file, rather than pretend there are no accounts.
-    if (!strict && lastGood) return structuredClone(lastGood);
-    throw new Error(t('アカウントの一覧 {file} を読めませんでした。中身を確認してください。', {file: registryFile()}));
+    if (!strict && lastGood) return cloneRegistry(lastGood);
+    throw new Error(t('アカウントの一覧 {file} を読めませんでした。中身を確認してください。', {file: f}));
   }
 }
 // Every change is read-modify-write of the one registry file, possibly from several processes at
@@ -145,8 +167,8 @@ function writeRegistry(reg) {
 // support already had. Registry entries for it only override its label.
 function listFrom(reg) {
   const named = reg.accounts.find(a => a.id === DEFAULT_ID);
-  const out = [{id: DEFAULT_ID, label: named?.label || 'default', createdAt: named?.createdAt || null}];
-  for (const a of reg.accounts) if (a.id !== DEFAULT_ID) out.push({id: a.id, label: a.label, createdAt: a.createdAt || null});
+  const out = [{id: DEFAULT_ID, label: named?.label || 'default', createdAt: named?.createdAt || null, reloginCommand: named?.reloginCommand || null}];
+  for (const a of reg.accounts) if (a.id !== DEFAULT_ID) out.push({id: a.id, label: a.label, createdAt: a.createdAt || null, reloginCommand: a.reloginCommand || null}); 
   return out;
 }
 function list() { return listFrom(readRegistry()); }
@@ -160,8 +182,9 @@ function get(id) { return list().find(a => a.id === id) || null; }
 // account-or-null shape for its many callers and mirrors the distinction
 // on resolve.ambiguous / resolve.candidates (the sessions.find pattern),
 // so a caller that cares can list the candidates instead of lying.
-function resolveDetailed(ref) {
-  const all = list(), r = String(ref || '').trim().toLowerCase();
+// Callers with a fresh inventory can resolve against that same snapshot.
+function resolveDetailed(ref, all = list()) {
+  const r = String(ref || '').trim().toLowerCase();
   if (!r) return {status: 'not-found', account: null, candidates: []};
   // An exact match is held to the same standard as a prefix one (fourth audit M20): when two
   // accounts carry the exact label asked for (a hand-edited or merged registry — add() blocks
@@ -241,7 +264,23 @@ function rename(id, label) {
   });
   return get(id);
 }
-// The store names / folders one account's secrets and browser profile live in.
+// External re-login driver for this account (2026-12-13): when the web login lapses and
+// the Edge one-tap cannot take it again (a windowless account has no profile), muser runs
+// this command and expects it to leave a fresh login in the account's web.enc — e.g. a
+// tool that holds the mailbox driving `account relogin --direct`. muser does not know or
+// care what the command is; null clears it.
+function setReloginCommand(id, command) {
+  const cmd = command == null ? null : String(command).trim();
+  if (cmd !== null && !cmd) throw new Error(t('再ログイン用コマンドを入力してください。'));
+  changeRegistry(reg => {
+    const found = reg.accounts.find(a => a.id === id);
+    if (!found && id !== DEFAULT_ID) throw new Error(t('アカウントが見つかりません: {id}', {id}));
+    if (found) { if (cmd) found.reloginCommand = cmd; else delete found.reloginCommand; }
+    else if (cmd) reg.accounts.push({id, label: 'default', createdAt: new Date().toISOString(), reloginCommand: cmd});
+  });
+  return get(id);
+}
+// The store names / folders one account's secrets and browser profile live in. 
 function filesFor(id) {
   if (id === DEFAULT_ID) return {web: 'web.enc', session: 'session.enc', device: 'device.enc', contact: 'contact.enc', browser: store.file('browser')};
   const base = 'accounts/' + id;
@@ -294,9 +333,21 @@ function remove(id) {
 // One shared name showed the other account's Muse after a switch or on a window started on
 // another account. The old {name} (the first account's) is kept as that account's.
 function nameFile() { return store.file('identity.json'); }
+let identityCache = null; // {file, stamp, data}
+function readIdentityCached() {
+  const f = nameFile();
+  const st = statStampBig(f);
+  if (st === 'ENOENT') { identityCache = {file: f, stamp: 'ENOENT', data: null}; return null; }
+  if (st && identityCache && identityCache.file === f && identityCache.stamp === st) return identityCache.data;
+  try {
+    const data = JSON.parse(fs.readFileSync(f, 'utf8'));
+    identityCache = {file: f, stamp: statStampBig(f), data};
+    return data;
+  } catch { return null; }
+}
 function museName(id = DEFAULT_ID) {
   try {
-    const v = JSON.parse(fs.readFileSync(nameFile(), 'utf8'));
+    const v = readIdentityCached();
     const n = v?.byAccount?.[id] || (id === DEFAULT_ID ? v?.name : null);
     return typeof n === 'string' && n ? n : 'Muse';
   } catch { return 'Muse'; }
@@ -471,4 +522,4 @@ function choose(candidates, {currentId = null, fresh = false, margin = 20, at} =
   return {id: best.id, reason: !alive.length ? 'all-exhausted' : hadCurrent ? 'failover' : 'least-used'};
 }
 
-module.exports = {DEFAULT_ID, list, get, resolve, resolveDetailed, add, rename, remove, activeId, setActive, filesFor, hasLogin, hasDevice, threshold, exhausted, choose, slug, validId, museName, rememberMuseName, usageCmd, rememberUsageCmdSent, rememberUsageSeen};
+module.exports = {DEFAULT_ID, list, get, resolve, resolveDetailed, add, rename, setReloginCommand, remove,  activeId, setActive, filesFor, hasLogin, hasDevice, threshold, exhausted, choose, slug, validId, museName, rememberMuseName, usageCmd, rememberUsageCmdSent, rememberUsageSeen};

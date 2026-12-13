@@ -24,6 +24,7 @@ import { drawCrash } from './entries/crash.mjs';
 import { drawBanner } from './entries/banner.mjs';
 import { drawProof } from './entries/proof.mjs';
 import { drawParity } from './entries/parity.mjs';
+import { drawThinking, drawThinkingPart } from './entries/thinking.mjs';
 import { drawLive } from './live/index.mjs';
 
 export function drawEntry(e, ctx) {
@@ -38,6 +39,8 @@ export function drawEntry(e, ctx) {
     case 'end': return drawEnd(e, ctx);
     case 'progress': return drawProgress(e, ctx);
     case 'tool': return drawTool(e, ctx);
+    case 'thinking': return drawThinking(e, ctx);
+    case 'thinking-part': return drawThinkingPart(e, ctx);
     case 'past': return drawPast(e, ctx);
     case 'focus': return drawFocus(e, ctx);
     case 'todos': return drawTodos(e, ctx);

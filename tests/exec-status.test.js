@@ -168,6 +168,76 @@ test('muser exec --status: the newest run by default, gone (5) when there is non
   assert.match(r.stdout, /older/);
 });
 
+test('exec session reference: polling shows the same id for both v1 shapes without flattening JSON', () => {
+  const {spawnSync} = require('node:child_process');
+  const home = tmp(), file = path.join(home, 'run.json');
+  const env = {...process.env, LOCALAPPDATA: home, USERPROFILE: home, HOME: home, MUSER_LANG: 'en'};
+  const poll = (...args) => spawnSync(process.execPath, [BIN, 'exec', '--status', file, ...args], {cwd: home, env, input: '', encoding: 'utf8', timeout: 30000});
+  for (const session of ['sess-b', {id: 'sess-b', title: 'sample'}]) {
+    const run = {version: 1, state: 'done', exit: 0, session};
+    fs.writeFileSync(file, JSON.stringify(run));
+    const text = poll(), json = poll('--json');
+    assert.equal(text.status, 0, text.stderr);
+    assert.equal(text.stdout.trim(), 'done · took 0s · exit 0 · session sess-b · tools 0');
+    assert.equal(json.status, 0, json.stderr);
+    assert.deepEqual(JSON.parse(json.stdout), run);
+    assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(run));
+  }
+});
+
+test('exec session reference: matching uses the id, not the title, and keeps ambiguous hits', () => {
+  const {find} = require('../src/server/status');
+  const a = {version: 1, pid: 101, session: {id: 'sess-A', title: 'sample'}};
+  const b = {version: 1, pid: 102, session: 'sess-B'};
+  const all = {execs: [a, b]};
+  assert.equal(find(all, 'SESS-a')?.item, a);
+  assert.equal(find(all, 'sess-b')?.item, b);
+  assert.equal(find(all, '101')?.item, a);
+  assert.deepEqual(find(all, 'sess')?.ambiguous.map(h => h.item), [a, b]);
+  assert.equal(find(all, 'sample'), null);
+  assert.equal(find(all, '[object'), null);
+  assert.equal(find({execs: [{session: {id: 123}}]}, '123'), null);
+});
+
+test('muser exec --status: a newer JSON array cannot hide a readable run', () => {
+  const {spawnSync} = require('node:child_process');
+  const home = tmp(), d = path.join(home, 'muser', 'exec');
+  fs.mkdirSync(d, {recursive: true});
+  const newer = path.join(d, '20261104-100000-2.json');
+  const older = path.join(d, '20261103-100000-1.json');
+  const env = {...process.env, LOCALAPPDATA: home, USERPROFILE: home, HOME: home, MUSER_LANG: 'en'};
+  const poll = (...args) => spawnSync(process.execPath, [BIN, 'exec', '--status', ...args, '--json'], {cwd: home, env, input: '', encoding: 'utf8', timeout: 30000});
+  // No implicit unwrapping, even when a list contains a plausible record.
+  fs.writeFileSync(newer, JSON.stringify([{state: 'done', exit: 0}]));
+  const empty = poll();
+  assert.equal(empty.status, 5);
+  assert.equal(JSON.parse(empty.stdout).file, null);
+  const valid = {state: 'done', exit: 2, reply: 'older legacy run'};
+  fs.writeFileSync(older, JSON.stringify(valid));
+  fs.writeFileSync(newer, '[]');
+  const latest = poll();
+  assert.equal(latest.status, 2, latest.stdout + latest.stderr);
+  assert.deepEqual(JSON.parse(latest.stdout), valid);
+  // Explicit selection must report the named file, not quietly read another.
+  const named = poll(newer);
+  assert.equal(named.status, 5);
+  assert.equal(JSON.parse(named.stdout).file, newer);
+});
+
+test('exec status: array filtering is opt-in; no-option latest retains report selection', () => {
+  const {spawnSync} = require('node:child_process');
+  const home = tmp(), d = path.join(home, 'muser', 'exec');
+  fs.mkdirSync(d, {recursive: true});
+  const file = path.join(d, '20261104-100000-2.json');
+  fs.writeFileSync(file, '[]');
+  const env = {...process.env, LOCALAPPDATA: home, USERPROFILE: home, HOME: home};
+  // Exercise the same no-option lookup as report assembly, not a report.
+  const probe = "const s = require(process.argv[1]); console.log(JSON.stringify([s.latest(), s.latest({recordsOnly: true})]));";
+  const r = spawnSync(process.execPath, ['-e', probe, require.resolve('../src/exec-status')], {cwd: home, env, encoding: 'utf8', timeout: 30000});
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), [file, null]);
+});
+
 // ---- Audit 2026-11-03, section J (#149-#155) regression tests ----
 const es = require('../src/exec-status');
 
@@ -319,4 +389,133 @@ test('summary: a finished run with turn usage shows its formatted tokens; withou
   assert.match(summary(withUsage, {now}), /tokens: 130\.8k 入 \/ 395 出/);
   const without = {...withUsage}; delete without.usage;
   assert.ok(!summary(without, {now}).includes('tokens:'), 'no tokens line without usage');
+});
+
+test('exec status: a delayed first write cannot overwrite a newer run on a reused path', t => {
+  const base = tmp(), folder = path.join(base, 'blocked'), file = path.join(folder, 'status.json');
+  fs.writeFileSync(folder, 'temporary blocker');
+  const older = new ExecStatus({file, prompt: 'older'});
+  assert.equal(older.write(), false);
+  fs.unlinkSync(folder);
+  fs.mkdirSync(folder);
+  const newer = new ExecStatus({file, prompt: 'newer'});
+  assert.equal(newer.finish({exit: 0, ok: true, reply: 'new result'}), true);
+  const expected = read(file);
+  assert.equal(older.write(), false, 'a late heartbeat must not claim another run’s file');
+  assert.match(older.writeError, /ほかの実行/);
+  assert.deepEqual(read(file), expected);
+  // Losing the next owner read does not grant the older job a fresh claim.
+  const originalRead = fs.readFileSync;
+  const unavailable = t.mock.method(fs, 'readFileSync', (target, ...args) => {
+    if (target === file) throw Object.assign(new Error('temporary read failure'), {code: 'EACCES'});
+    return originalRead(target, ...args);
+  });
+  assert.equal(older.write(), false, 'an unreadable replacement is not the original file either');
+  unavailable.mock.restore();
+  assert.deepEqual(read(file), expected);
+});
+
+test('exec status: a first-write failure can still retry over the unchanged previous result', t => {
+  const file = path.join(tmp(), 'status.json');
+  const previous = new ExecStatus({file, prompt: 'previous'});
+  assert.equal(previous.finish({exit: 0, ok: true}), true);
+  const current = new ExecStatus({file, prompt: 'current'});
+  const write = fs.writeFileSync;
+  const failure = t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+    if (String(target).startsWith(file + '.tmp-')) throw new Error('temporary write failure');
+    return write(target, ...args);
+  });
+  assert.equal(current.write(), false);
+  failure.mock.restore();
+  assert.equal(current.write(), true);
+  assert.equal(read(file).owner, current.owner);
+});
+
+test('exec status: a superseded writer stops final retries and cannot resurrect a removed result', () => {
+  const file = path.join(tmp(), 'status.json');
+  const before = process.listenerCount('SIGINT');
+  const older = new ExecStatus({file, prompt: 'older'}).start();
+  const newer = new ExecStatus({file, prompt: 'newer'});
+  assert.equal(newer.finish({exit: 0, ok: true, reply: 'current'}), true);
+  assert.equal(older.finish({exit: 1, ok: false}), false);
+  assert.equal(older.finalWritePending, false);
+  assert.equal(older.finishTimer, null);
+  assert.equal(process.listenerCount('SIGINT'), before);
+  assert.match(older.takeWriteError(), /ほかの実行/);
+  assert.equal(read(file).reply, 'current');
+  fs.unlinkSync(file);
+  older.log('late output');
+  assert.equal(older.finish({exit: 0}), false);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(older.takeWriteError(), null);
+});
+
+test('exec status: a changed file with unreadable ownership waits and cancels a pending finish on takeover', t => {
+  const file = path.join(tmp(), 'status.json');
+  const older = new ExecStatus({file, prompt: 'older'}).start();
+  const newer = new ExecStatus({file, prompt: 'newer'});
+  assert.equal(newer.finish({exit: 0, ok: true, reply: 'current'}), true);
+  const expected = read(file), originalRead = fs.readFileSync;
+  const unavailable = t.mock.method(fs, 'readFileSync', (target, ...args) => {
+    if (target === file) throw Object.assign(new Error('temporary read failure'), {code: 'EACCES'});
+    return originalRead(target, ...args);
+  });
+  assert.equal(older.finish({exit: 1, ok: false}), false);
+  assert.equal(older.finalWritePending, true, 'read failure alone does not prove a takeover');
+  unavailable.mock.restore();
+  assert.deepEqual(read(file), expected);
+  assert.equal(older.write(), false, 'retry sees the new owner');
+  assert.equal(older.finalWritePending, false);
+  assert.equal(older.finishTimer, null);
+  assert.deepEqual(read(file), expected);
+});
+
+test('exec status: a temporary ownership read failure can recover for an unchanged owner', t => {
+  const file = path.join(tmp(), 'status.json');
+  const writer = new ExecStatus({file, prompt: 'original'});
+  assert.equal(writer.write(), true);
+  fs.writeFileSync(file, JSON.stringify(read(file)) + '\n');
+  const originalRead = fs.readFileSync;
+  const unavailable = t.mock.method(fs, 'readFileSync', (target, ...args) => {
+    if (target === file) throw Object.assign(new Error('temporary read failure'), {code: 'EACCES'});
+    return originalRead(target, ...args);
+  });
+  assert.equal(writer.write(), false);
+  unavailable.mock.restore();
+  assert.equal(writer.finish({exit: 0, ok: true, reply: 'recovered'}), true);
+  assert.equal(read(file).reply, 'recovered');
+});
+
+test('exec status: atomic replacement with equal size and mtime removes a finished run from open jobs', () => {
+  const folder = tmp(), file = path.join(folder, '20251201-000000-1.json');
+  const stamp = new Date('2025-12-01T00:00:00Z');
+  const open = () => require('../src/server/status').execRuns({
+    execStatus: {...es, dir: () => folder}, isAlive: () => true, now: stamp.getTime() + 1000,
+  });
+  for (const [target, state] of [[file, 'running'], [file + '.tmp', 'done']]) {
+    const data = {version: 1, state, pid: 11, session: 'test', startedAt: stamp, updatedAt: stamp};
+    fs.writeFileSync(target, JSON.stringify(data).padEnd(200));
+    fs.utimesSync(target, stamp, stamp);
+  }
+  assert.equal(open().length, 1);
+  fs.renameSync(file + '.tmp', file);
+  assert.equal(read(file).state, 'done');
+  assert.deepEqual(open(), []);
+});
+
+test('exec status: a clock setback cannot pin the previous session list', () => {
+  fs.mkdirSync(dir(), {recursive: true});
+  const file = path.join(dir(), '20251201-000000-' + process.pid + '.json');
+  const before = Date.now() + 60000;
+  try {
+    fs.writeFileSync(file, JSON.stringify({session: 'before-clock-step'}));
+    assert.ok(es.sessionIds({now: before, ttlMs: 0}).has('before-clock-step'));
+    fs.writeFileSync(file, JSON.stringify({session: 'after-clock-step'}));
+    const ids = es.sessionIds({now: before - 60000});
+    assert.ok(ids.has('after-clock-step'));
+    assert.ok(!ids.has('before-clock-step'));
+  } finally {
+    fs.rmSync(file, {force: true});
+    es.sessionIds({ttlMs: 0});
+  }
 });

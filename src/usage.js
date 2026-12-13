@@ -35,8 +35,10 @@ function fresh() { return {version: 1, days: {}, minutes: {}, totals: {realInTok
 // an unknown version number itself — round-trip: load() carries them on
 // the store and save() writes them back verbatim.
 const REAL_KEYS = new Set(['realInTokens', 'realOutTokens']);
-const DAY_KEYS = new Set(['turns', 'toolCalls', 'inChars', 'outChars', 'inTokens', 'outTokens', 'inTextChars', 'outTextChars', 'realInTokens', 'realOutTokens']);
-const STORE_KEYS = new Set(['version', 'days', 'minutes', 'totals', 'realSince', 'updatedAt']);
+const DAY_KEYS = new Set(['turns', 'toolCalls', 'inChars', 'outChars', 'inTokens', 'outTokens', 'inTextChars', 'outTextChars', 'realInTokens', 'realOutTokens', 'providers']);
+const STORE_KEYS = new Set(['version', 'days', 'minutes', 'totals', 'realSince', 'providerSince', 'updatedAt']);
+const TOTALS_KEYS = new Set(['realInTokens', 'realOutTokens', 'providers']);
+const PROVIDER_KEYS = new Set(['in', 'cachedIn', 'createdIn', 'out', 'cost', 'turns', 'label', 'model', 'cachedPartial', 'createdPartial', 'costPartial', 'costEstimated']);
 function unknownFields(obj, known) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
   return Object.fromEntries(Object.entries(obj).filter(([k]) => !known.has(k)));
@@ -67,9 +69,103 @@ function legacyMinute(k) {
 function firstRealDay(days) {
   return Object.keys(days).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k) && (days[k].realInTokens || days[k].realOutTokens)).sort()[0] || null;
 }
+function firstProviderDay(days) {
+  return Object.keys(days).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k) && days[k].providers).sort()[0] || null;
+}
 function cleanReal(b) {
   const d = b && typeof b === 'object' && !Array.isArray(b) ? b : {};
   return {...unknownFields(d, REAL_KEYS), realInTokens: num(d.realInTokens), realOutTokens: num(d.realOutTokens)};
+}
+
+// The user's own models (openai-kind providers), tallied apart from Muse:
+// days[key].providers and totals.providers map a provider id to
+// {in, cachedIn?, createdIn?, out, cost?, turns, label?, model?, cachedPartial?,
+// createdPartial?, costPartial?, costEstimated?}. cachedIn and createdIn are
+// parts of `in`, never added to it.
+// A field the server never reported stays absent (not 0), and a sum that
+// missed some replies carries its partial flag, so /usage can say 以上.
+// Cost is dollars: num() would floor $0.007 to 0, so it has its own reader
+// (a numeric string counts, 'unavailable' and junk do not), rounded to
+// 1e-10 so repeated addition does not store 0.007439070000000001.
+function money(v) {
+  if (typeof v === 'string') { if (!v.trim()) return undefined; v = Number(v); }
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v * 1e10) / 1e10 : undefined;
+}
+function cleanProviderBucket(b) {
+  const d = b && typeof b === 'object' && !Array.isArray(b) ? b : {};
+  const out = {...unknownFields(d, PROVIDER_KEYS), in: num(d.in), out: num(d.out), turns: num(d.turns)};
+  if (d.cachedIn !== undefined) out.cachedIn = Math.min(out.in, num(d.cachedIn));
+  if (d.createdIn !== undefined) out.createdIn = Math.min(out.in, num(d.createdIn));
+  const cost = money(d.cost);
+  if (cost !== undefined) out.cost = cost;
+  if (typeof d.label === 'string' && d.label) out.label = d.label.slice(0, 200);
+  if (typeof d.model === 'string' && d.model) out.model = d.model.slice(0, 200);
+  if (d.cachedPartial === true && out.cachedIn !== undefined) out.cachedPartial = true;
+  if (d.createdPartial === true && out.createdIn !== undefined) out.createdPartial = true;
+  if (d.costPartial === true && out.cost !== undefined) out.costPartial = true;
+  if (d.costEstimated === true && out.cost !== undefined) out.costEstimated = true;
+  return out;
+}
+// A providers map, healed. Built through a Map so an id like '__proto__'
+// stays an ordinary entry instead of rewriting the object's prototype.
+function cleanProviders(p) {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return undefined;
+  const entries = Object.entries(p).filter(([id, b]) => id && id.length <= 128 && b && typeof b === 'object' && !Array.isArray(b)).slice(0, 128);
+  return entries.length ? Object.fromEntries(entries.map(([id, b]) => [id, cleanProviderBucket(b)])) : undefined;
+}
+function cleanTotals(b) {
+  const d = b && typeof b === 'object' && !Array.isArray(b) ? b : {};
+  const providers = cleanProviders(d.providers);
+  return {...unknownFields(d, TOTALS_KEYS), realInTokens: num(d.realInTokens), realOutTokens: num(d.realOutTokens), ...(providers ? {providers} : {})};
+}
+// Fold buckets of one provider (several days, or a stored bucket plus one
+// reply) into one. A field present in some and absent in others — where the
+// absent ones actually ran turns — makes the sum partial.
+function mergeProviderBuckets(buckets) {
+  const list = buckets.filter(b => b && typeof b === 'object');
+  if (!list.length) return {in: 0, out: 0, turns: 0};
+  const out = {...unknownFields(list[list.length - 1], PROVIDER_KEYS), in: 0, out: 0, turns: 0};
+  let cached = 0, cachedSeen = false, cachedMissed = false, created = 0, createdSeen = false, createdMissed = false, cost = 0, costSeen = false, costMissed = false;
+  for (const raw of list) {
+    const b = cleanProviderBucket(raw);
+    out.in += b.in; out.out += b.out; out.turns += b.turns;
+    if (b.label) out.label = b.label;
+    if (b.model) out.model = b.model;
+    if (b.cachedIn !== undefined) { cached += b.cachedIn; cachedSeen = true; if (b.cachedPartial) cachedMissed = true; }
+    else if (b.turns > 0) cachedMissed = true;
+    if (b.createdIn !== undefined) { created += b.createdIn; createdSeen = true; if (b.createdPartial) createdMissed = true; }
+    else if (b.turns > 0) createdMissed = true;
+    if (b.cost !== undefined) { cost += b.cost; costSeen = true; if (b.costPartial) costMissed = true; if (b.costEstimated) out.costEstimated = true; }
+    else if (b.turns > 0) costMissed = true;
+  }
+  if (cachedSeen) { out.cachedIn = Math.min(out.in, cached); if (cachedMissed) out.cachedPartial = true; }
+  if (createdSeen) { out.createdIn = Math.min(out.in, created); if (createdMissed) out.createdPartial = true; }
+  if (costSeen) { out.cost = money(cost); if (costMissed) out.costPartial = true; }
+  if (!costSeen) delete out.costEstimated;
+  return out;
+}
+// One reply's provider usage into a providers map; returns the new map, or
+// null when the delta is not a usable provider reply at all.
+function addProviderUsage(providers, pu) {
+  if (!pu || typeof pu !== 'object' || Array.isArray(pu)) return null;
+  const id = typeof pu.id === 'string' ? pu.id.trim() : '';
+  if (!id || id.length > 128) return null;
+  const reply = {in: num(pu.inputTokens ?? pu.in), out: num(pu.outputTokens ?? pu.out), turns: 1};
+  const cached = pu.cachedTokens ?? pu.cachedIn;
+  if (cached !== undefined && cached !== null) reply.cachedIn = Math.min(reply.in, num(cached));
+  const created = pu.cacheCreatedTokens ?? pu.createdIn;
+  if (created !== undefined && created !== null) reply.createdIn = Math.min(reply.in, num(created));
+  const cost = money(pu.cost);
+  if (cost !== undefined) reply.cost = cost;
+  if (typeof pu.label === 'string' && pu.label) reply.label = pu.label.slice(0, 200);
+  if (typeof pu.model === 'string' && pu.model) reply.model = pu.model.slice(0, 200);
+  if ((pu.cachedPartial === true || pu.partial === true) && reply.cachedIn !== undefined) reply.cachedPartial = true;
+  if ((pu.cacheCreatedPartial === true || pu.createdPartial === true || pu.partial === true) && reply.createdIn !== undefined) reply.createdPartial = true;
+  if ((pu.costPartial === true || pu.partial === true) && reply.cost !== undefined) reply.costPartial = true;
+  if (pu.costEstimated === true && reply.cost !== undefined) reply.costEstimated = true;
+  const map = new Map(Object.entries(cleanProviders(providers) || {}));
+  map.set(id, mergeProviderBuckets([map.get(id), reply].filter(Boolean)));
+  return Object.fromEntries(map);
 }
 
 // A corrupt store must never be silently wiped: move the bad file aside with a
@@ -96,6 +192,8 @@ function cleanDay(day) {
   // from the inTokens/outTokens estimates above, which stay estimate-only.
   if (d.realInTokens !== undefined) out.realInTokens = num(d.realInTokens);
   if (d.realOutTokens !== undefined) out.realOutTokens = num(d.realOutTokens);
+  const providers = cleanProviders(d.providers);
+  if (providers) out.providers = providers;
   return out;
 }
 
@@ -124,11 +222,19 @@ function parseStore(raw) {
       // the days it still holds (real counting only began with those days, so
       // there is nothing older to miss).
       let totals;
-      if (data.totals && typeof data.totals === 'object' && !Array.isArray(data.totals)) totals = cleanReal(data.totals);
+      if (data.totals && typeof data.totals === 'object' && !Array.isArray(data.totals)) totals = cleanTotals(data.totals);
       else { totals = {realInTokens: 0, realOutTokens: 0}; for (const d of Object.values(days)) { totals.realInTokens += d.realInTokens || 0; totals.realOutTokens += d.realOutTokens || 0; } }
+      // A totals bucket without providers over days that have them (a store
+      // from before the running provider total): seed it from the kept days.
+      if (!totals.providers) {
+        const byId = new Map();
+        for (const k of Object.keys(days).sort()) for (const [id, b] of Object.entries(days[k].providers || {})) byId.set(id, [...(byId.get(id) || []), b]);
+        if (byId.size) totals.providers = Object.fromEntries([...byId].map(([id, list]) => [id, mergeProviderBuckets(list)]));
+      }
       // When real counting began: kept once known, so it survives the month of days being pruned.
       const realSince = typeof data.realSince === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.realSince) ? data.realSince : firstRealDay(days);
-      return {version: keptVersion(data.version), ...unknownFields(data, STORE_KEYS), days, minutes, totals, realSince, updatedAt: data.updatedAt || null};
+      const providerSince = typeof data.providerSince === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.providerSince) ? data.providerSince : firstProviderDay(days);
+      return {version: keptVersion(data.version), ...unknownFields(data, STORE_KEYS), days, minutes, totals, realSince, providerSince, updatedAt: data.updatedAt || null};
     }
   } catch {}
   return null;
@@ -178,7 +284,7 @@ function save(store) {
   // (wave 18): its version number and its unknown top-level fields — the
   // day/minute/totals extras ride inside those buckets themselves, healed
   // only in their known fields by cleanDay/cleanReal.
-  const data = {version: keptVersion(store.version), ...unknownFields(store, STORE_KEYS), days: store.days || {}, minutes: store.minutes || {}, totals: cleanReal(store.totals), ...(store.realSince ? {realSince: store.realSince} : {}), updatedAt: new Date().toISOString()};
+  const data = {version: keptVersion(store.version), ...unknownFields(store, STORE_KEYS), days: store.days || {}, minutes: store.minutes || {}, totals: cleanTotals(store.totals), ...(store.realSince ? {realSince: store.realSince} : {}), ...(store.providerSince ? {providerSince: store.providerSince} : {}), updatedAt: new Date().toISOString()};
   const temp = f + '.tmp-' + crypto.randomBytes(6).toString('hex');
   try {
     fs.writeFileSync(temp, JSON.stringify(data, null, 1));
@@ -289,7 +395,42 @@ function dayTokens(day, charsKey, tokensKey, textCharsKey) {
 // (local date) and persist. A delta may also carry the actual inText / outText, in
 // which case a script-aware token estimate is stored alongside the character counts.
 // Returns today's bucket.
-function record(delta = {}) { return withLock(() => recordUnlocked(delta)); }
+// Batched tool-call counter for hot runtime listeners (bin/muser.js): avoids
+// acquiring usage.json.lock + reading/writing the full store on every single
+// tool call (main + parallel workers), flushing every ~2 s, on any sync
+// record() call, and on process exit.
+let pendingToolCalls = 0, pendingFlushTimer = null, pendingExitBound = false;
+function takePendingToolCalls() {
+  const n = pendingToolCalls;
+  pendingToolCalls = 0;
+  if (pendingFlushTimer) { clearTimeout(pendingFlushTimer); pendingFlushTimer = null; }
+  return n;
+}
+function flushPending() {
+  const n = takePendingToolCalls();
+  if (n > 0) { try { record({toolCalls: n}); } catch {} }
+}
+function recordDeferred(delta = {}) {
+  const tc = num(delta.toolCalls);
+  if (tc && Object.keys(delta).every(k => k === 'toolCalls')) {
+    pendingToolCalls += tc;
+    if (!pendingExitBound) {
+      pendingExitBound = true;
+      process.once('exit', () => { try { flushPending(); } catch {} });
+    }
+    if (!pendingFlushTimer) {
+      pendingFlushTimer = setTimeout(() => { pendingFlushTimer = null; flushPending(); }, 2000);
+      pendingFlushTimer.unref?.();
+    }
+    return null;
+  }
+  return record(delta);
+}
+function record(delta = {}) {
+  const extraTc = takePendingToolCalls();
+  const merged = extraTc ? {...delta, toolCalls: num(delta.toolCalls) + extraTc} : delta;
+  return withLock(() => recordUnlocked(merged));
+}
 function recordUnlocked(delta = {}) {
   const store = load();
   const key = dayKey();
@@ -326,6 +467,17 @@ function recordUnlocked(delta = {}) {
     store.minutes[mk] = bucket;
     store.totals.realInTokens += num(realIn); store.totals.realOutTokens += num(realOut);
     if (!store.realSince && (num(realIn) || num(realOut))) store.realSince = key;
+  }
+  // One reply on the user's own model (delta.providerUsage, from the
+  // provider-usage event): into today's providers and the running total,
+  // never into the Muse real-token fields above.
+  if (delta.providerUsage) {
+    const dayProviders = addProviderUsage(day.providers, delta.providerUsage);
+    if (dayProviders) {
+      day.providers = dayProviders;
+      store.totals.providers = addProviderUsage(store.totals.providers, delta.providerUsage);
+      if (!store.providerSince) store.providerSince = key;
+    }
   }
   store.days[key] = day;
   // The tally grew one day entry forever: nothing ever removed an old day, though the
@@ -367,7 +519,8 @@ function summarize(store) {
   const today = withTokens(store.days[dayKey()]);
   const last7 = emptyDay();
   let approxIn = 0, approxOut = 0, realIn = 0, realOut = 0; // summed per day, so text-estimated days and count-only days mix correctly
-  for (let i = 0; i < 7; i++) {
+  const providerDays = new Map(); // id -> that provider's day buckets, oldest first
+  for (let i = 6; i >= 0; i--) {
     const d = new Date();
     d.setDate(d.getDate() - i);
     const b = cleanDay(store.days[dayKey(d)]);
@@ -379,7 +532,18 @@ function summarize(store) {
     approxOut += dayTokens(b, 'outChars', 'outTokens', 'outTextChars');
     realIn += b.realInTokens || 0;
     realOut += b.realOutTokens || 0;
+    for (const [id, bucket] of Object.entries(b.providers || {})) providerDays.set(id, [...(providerDays.get(id) || []), bucket]);
   }
+  // The user's own models, per provider: today / last 7 days from the day
+  // buckets, all time from the running total (the days prune after a month).
+  const totals = cleanTotals(store.totals);
+  const providerIds = new Set([...Object.keys(today.providers || {}), ...providerDays.keys(), ...Object.keys(totals.providers || {})]);
+  const providers = [...providerIds].map(id => {
+    const allTime = totals.providers?.[id] || {in: 0, out: 0, turns: 0};
+    const last7p = mergeProviderBuckets(providerDays.get(id) || []);
+    const todayP = today.providers?.[id] || {in: 0, out: 0, turns: 0};
+    return {id, label: allTime.label || last7p.label || todayP.label || id, model: allTime.model || last7p.model || todayP.model || null, today: todayP, last7: last7p, allTime};
+  }).sort((a, b) => (b.allTime.cost || 0) - (a.allTime.cost || 0) || b.allTime.in - a.allTime.in || a.id.localeCompare(b.id));
   // The last hour: the trailing 60 minute buckets (this minute and the 59
   // before it) out of the per-minute tally. Both bounds: buckets from a
   // clock that has since been set back are in the future and must not count
@@ -389,7 +553,7 @@ function summarize(store) {
   const hEnd = minuteKey();
   for (const [k, b] of Object.entries(store.minutes || {})) if (k >= hCutoff && k <= hEnd) { hour.realInTokens += b.realInTokens || 0; hour.realOutTokens += b.realOutTokens || 0; }
   const start7 = new Date(); start7.setDate(start7.getDate() - 6);
-  return {today, last7: {...last7, approxIn, approxOut, approxTokens: approxIn + approxOut, realInTokens: realIn, realOutTokens: realOut}, lastHour: hour, allTime: cleanReal(store.totals),
+  return {today, last7: {...last7, approxIn, approxOut, approxTokens: approxIn + approxOut, realInTokens: realIn, realOutTokens: realOut}, lastHour: hour, allTime: {realInTokens: totals.realInTokens, realOutTokens: totals.realOutTokens}, providers, providerSince: store.providerSince || null,
     // The real windows count only from realSince: a 7-day line that began counting 2 days ago
     // read like 7 days, and equal to "today" and "all time" it looked broken.
     realSince: store.realSince || null, realSince7: store.realSince && store.realSince > dayKey(start7) ? store.realSince : null,
@@ -417,8 +581,13 @@ function bucketLine(b) {
 }
 
 function formatSummary() {
-  const s = summary();
+  // A display must not move a damaged store aside or present it as an empty one.
+  const s = peekSummary();
   const lim = limits();
+  const header = t('muser の記録（この PC で数えた目安）');
+  const limitsLine = t('上限: 1ターンのツール上限 {perTurn} 回（MUSER_MAX_TOOL_CALLS_PER_TURN） / 1日のターン上限 {daily}',
+    {perTurn: lim.perTurnTools, daily: lim.dailyTurns ? String(lim.dailyTurns) : t('なし')});
+  if (s.corrupt) return [header, t('  → 利用記録は読めませんでした（なくても作業はできます）'), limitsLine].join('\n');
   const {formatUsage} = require('./turn-usage');
   // A window's real line, only when that window measured anything: the estimate
   // lines stand alone otherwise (as today's real line always behaved). The
@@ -427,8 +596,23 @@ function formatSummary() {
   // stayed English in the Japanese UI (wave 7).
   const realLine = (label, b, since) => (b.realInTokens || b.realOutTokens)
     ? [t(label, {formatted: formatUsage({inputTokens: b.realInTokens || 0, outputTokens: b.realOutTokens || 0})}) + (since ? t('（{date} から記録）', {date: sinceLabel(since)}) : '')] : [];
+  // The user's own models, one block per provider. The window line reuses
+  // formatUsage, so cache / cost / 以上 / 約 read exactly as on a turn-end line;
+  // a server that reports neither shows the plain in/out line.
+  const providerLine = (label, b) => t(label, {turns: b.turns, formatted: formatUsage({inputTokens: b.in, outputTokens: b.out,
+    ...(b.cachedIn !== undefined ? {cachedTokens: b.cachedIn} : {}), ...(b.createdIn !== undefined ? {cacheCreatedTokens: b.createdIn} : {}), ...(b.cost !== undefined ? {cost: b.cost} : {}),
+    ...(b.cachedPartial ? {cachedPartial: true} : {}), ...(b.createdPartial ? {cacheCreatedPartial: true} : {}), ...(b.costPartial ? {costPartial: true} : {}), ...(b.costEstimated ? {costEstimated: true} : {})})});
+  const providerLines = (s.providers || []).length ? [
+    t('自前のモデル（この PC の記録）') + (s.providerSince ? t('（{date} から記録）', {date: sinceLabel(s.providerSince)}) : ''),
+    ...(s.providers || []).flatMap(p => [
+      '  ' + p.label + (p.model && p.model !== p.label ? ' · ' + p.model : ''),
+      providerLine('    今日: {formatted}（{turns} ターン）', p.today),
+      providerLine('    直近7日: {formatted}（{turns} ターン）', p.last7),
+      providerLine('    累計: {formatted}（{turns} ターン）', p.allTime),
+    ]),
+  ] : [];
   return [
-    t('muser の記録（この PC で数えた目安）'),
+    header,
     t('今日: {line}', {line: bucketLine(s.today)}),
     // The real tokens, window by window, next to the estimates they belong to:
     // the last hour, today, the last 7 days and all time (Muse's measured
@@ -438,8 +622,8 @@ function formatSummary() {
     t('直近7日: {line}', {line: bucketLine(s.last7)}),
     ...realLine('直近7日の実績: {formatted}（Muse の実測値）', s.last7, s.realSince7),
     ...realLine('累計の実績: {formatted}（Muse の実測値）', s.allTime, s.realSince),
-    t('上限: 1ターンのツール上限 {perTurn} 回（MUSER_MAX_TOOL_CALLS_PER_TURN） / 1日のターン上限 {daily}',
-      {perTurn: lim.perTurnTools, daily: lim.dailyTurns ? String(lim.dailyTurns) : t('なし')}),
+    ...providerLines,
+    limitsLine,
   ].join('\n');
 }
 
@@ -468,15 +652,17 @@ async function findAction(web, maxChunks = 2000, deadlineMs = 30000) {
   // the same not-found error a crawl that ran out of chunks gives.
   const until = Date.now() + deadlineMs;
   const html = await web.pageText('/');
-  const queue = [...new Set([...html.matchAll(/\/_next\/static\/chunks\/([A-Za-z0-9_.-]+\.js)/g)].map(m => m[1]))], seen = new Set();
+  // Chunk paths are kept relative to /_next/static/: muse.ai moved them from chunks/ to
+  // immutable/chunks/ (seen 2026-12-04), and the crawl that only knew chunks/ found nothing.
+  const queue = [...new Set([...html.matchAll(/\/_next\/static\/((?:immutable\/)?chunks\/[A-Za-z0-9_.-]+\.js)/g)].map(m => m[1]))], seen = new Set();
   while (queue.length && seen.size < maxChunks) {
     if (Date.now() >= until) break;
     const f = queue.shift(); if (seen.has(f)) continue; seen.add(f);
-    let text; try { text = await web.pageText('/_next/static/chunks/' + f); } catch { continue; }
+    let text; try { text = await web.pageText('/_next/static/' + f); } catch { continue; }
     if (Date.now() >= until) break;
     const m = text.includes('fetchSubscriptionAction') && text.match(/createServerReference\)\("([0-9a-f]{40,44})"[^)]{0,160}"fetchSubscriptionAction"\)/);
     if (m) return m[1];
-    for (const ref of text.matchAll(/static\/chunks\/([A-Za-z0-9_.-]+\.js)/g)) if (!seen.has(ref[1])) queue.push(ref[1]);
+    for (const ref of text.matchAll(/static\/((?:immutable\/)?chunks\/[A-Za-z0-9_.-]+\.js)/g)) if (!seen.has(ref[1])) queue.push(ref[1]);
   }
   throw new Error(t('Muse の利用状況の取得先が見つかりませんでした'));
 }
@@ -600,4 +786,4 @@ function formatPlan(p) {
   ].join('\n');
 }
 
-module.exports = {record, load, peek, save, summary, peekSummary, limits, formatSummary, file, dayKey, minuteKey, sinceLabel, plan, resetWeb, formatPlan, formatPercent, parseSubscription, shapePlan, findAction, withLock, estTokens, cleanDay};
+module.exports = {record, recordDeferred, flushPending, load, peek, save, summary, peekSummary, limits, formatSummary, file, dayKey, minuteKey, sinceLabel, plan, resetWeb, formatPlan, formatPercent, parseSubscription, shapePlan, findAction, withLock, estTokens, cleanDay};

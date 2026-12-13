@@ -25,6 +25,18 @@ test('todo.write takes the list as an array as well as JSON text, and skips junk
   assert.deepEqual(ctx.todos, [{content: 'c', status: 'completed'}]);
 });
 
+test('todo.write reads the item text from `text` or `title` when `content` is missing', () => {
+  const {TOOLS} = require('../src/tools');
+  const ctx = {todos: []};
+  TOOLS['todo.write'].run({todos: [{text: 'from text', status: 'in_progress'}, {title: 'from title'}, {content: 'from content', text: 'ignored'}, {content: '', text: 'empty content falls back'}]}, ctx);
+  assert.deepEqual(ctx.todos, [
+    {content: 'from text', status: 'in_progress'},
+    {content: 'from title', status: 'pending'},
+    {content: 'from content', status: 'pending'},
+    {content: 'empty content falls back', status: 'pending'},
+  ]);
+});
+
 test("a stale device token is replaced by the one another window saved, without a refresh", async () => {
   const {PcAuth} = require('../src/core/pc-auth');
   let disk = {nodeId: 'n', sdkToken: 's', device: {access_token: 'old', refresh_token: 'r:1'}};

@@ -142,7 +142,17 @@ function invalidEntryError(name) {
   return new Error('Invalid MCP server config for "' + name + '": the entry must be an object (for example {"command": ...} or {"url": ...}).');
 }
 
-function load() {
+let metaCache = null; // {file, stamp, cfg}
+function mcpFileStamp() {
+  try { const st = fs.statSync(FILE, {bigint: true}); return st.ino + ':' + st.size + ':' + st.mtimeNs + ':' + st.ctimeNs; }
+  catch (e) { return e?.code === 'ENOENT' ? 'ENOENT' : null; }
+}
+function load({resolveSecrets: wantSecrets = true} = {}) {
+  if (!wantSecrets) {
+    const stamp = mcpFileStamp();
+    if (stamp === 'ENOENT') { lastConfigError = ''; metaCache = {file: FILE, stamp: 'ENOENT', cfg: {mcpServers: {}}}; return {mcpServers: {}}; }
+    if (stamp && metaCache && metaCache.file === FILE && metaCache.stamp === stamp) return metaCache.cfg;
+  }
   let raw;
   try { raw = fs.readFileSync(FILE, 'utf8'); } catch { lastConfigError = ''; return {mcpServers: {}}; }
   let cfg = null;
@@ -152,6 +162,7 @@ function load() {
     lastConfigError = '';
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     try { fs.renameSync(FILE, FILE + '.corrupt-' + stamp); } catch {}
+    metaCache = null;
     return {mcpServers: {}};
   }
   // A wrong top-level "mcpServers" shape is recorded, not thrown (see
@@ -161,6 +172,13 @@ function load() {
     lastConfigError = mcpServersShapeError();
     cfg = {...cfg, mcpServers: {}};
   } else lastConfigError = '';
+  if (!wantSecrets) {
+    // Metadata-only callers (e.g. GET /api/settings) only read server names and
+    // enabled flags; skip resolveSecrets() so DPAPI/PowerShell never blocks the server.
+    normalizeEnabled(cfg);
+    metaCache = {file: FILE, stamp: mcpFileStamp(), cfg};
+    return cfg;
+  }
   const hadPlaintext = hasPlaintextValues(cfg);
   const resolved = resolveSecrets(cfg);
   normalizeEnabled(resolved);

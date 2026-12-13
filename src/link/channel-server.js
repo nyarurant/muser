@@ -112,6 +112,9 @@ const CHANNEL_REQ_RULES = [
   ['GET', /^\/api\/server$/],
   ['GET', /^\/api\/ui-config$/], // app-ux: the GUI theme, read-only like /api/server
   ['POST', /^\/api\/sessions\/[^/]+\/(?:open|close)$/],
+  // Codex Remote's API (src/remote-compat): the Android app's bootstrap, actions and uploads.
+  ['GET', /^\/api\/remote\/bootstrap$/],
+  ['POST', /^\/api\/remote\/(?:action|upload)$/],
 ];
 function isAllowedChannelRequest(method, rawPath) {
   const p = channelPathname(rawPath);
@@ -132,7 +135,7 @@ function isAllowedChannelSubscription(rawPath) {
   if (!p) return false;
   if (!p.startsWith('/api/')) return true; // as above: no serve route exists there
   // Only the per-conversation SSE stream; /api/server/events never matches.
-  return /^\/api\/(?:s\/[^/]+\/)?events$/.test(p);
+  return /^\/api\/(?:s\/[^/]+\/)?events$/.test(p) || p === '/api/remote/events';
 }
 
 // In-flight / undelivered request outcomes, shared by every channel that
@@ -175,14 +178,33 @@ function requestFingerprint(method, path, body) {
 // ledger stays over the cap until entries settle or expire — the memory
 // bound yields to correctness.
 function evictLedgerEntries(ledger, replayWindowMs) {
-  while (ledger.size > MAX_LEDGER_ENTRIES) {
-    let victim = null;
-    for (const [k, e] of ledger) {
-      if (e.aborted || (e.settled && Date.now() - e.settledAt > replayWindowMs)) { victim = k; break; }
+  const now = Date.now();
+  // Always drop aborted entries and entries whose replay window has closed so
+  // large response bodies (state/outputs/avatars) do not sit in RAM until 256
+  // more requests arrive. Never drop an in-flight entry or a settled entry
+  // still inside its replay window (wave18 correctness rule above).
+  for (const [k, e] of ledger) {
+    if (e.aborted || (e.settled && now - e.settledAt > replayWindowMs)) {
+      e.result = null;
+      ledger.delete(k);
     }
-    if (victim === null) break;
-    ledger.delete(victim);
   }
+}
+const ledgerSweepTimers = new WeakMap();
+function scheduleLedgerSweep(ledger, replayWindowMs) {
+  if (ledgerSweepTimers.has(ledger)) return;
+  const delay = Math.max(1000, Number(replayWindowMs) || 60000) + 1000;
+  const timer = setTimeout(() => {
+    ledgerSweepTimers.delete(ledger);
+    evictLedgerEntries(ledger, replayWindowMs);
+    if (ledger.size > 0) {
+      let hasSettled = false;
+      for (const e of ledger.values()) { if (e.settled) { hasSettled = true; break; } }
+      if (hasSettled) scheduleLedgerSweep(ledger, replayWindowMs);
+    }
+  }, delay);
+  timer.unref?.();
+  ledgerSweepTimers.set(ledger, timer);
 }
 
 // Accept the keys in loadOrCreateLinkKeys()'s shape, or a bare Noise pair.
@@ -296,6 +318,7 @@ async function handleChannelSocket(ws, ctx) {
     for (const e of deliveredEntries) {
       if ([...e.deliveredTo].every(ref => ref.isClosed())) e.deliveryUnknown = true;
     }
+    deliveredEntries.clear();
   };
   ws.on('close', () => {
     channelClosed = true;
@@ -564,7 +587,8 @@ async function handleChannelSocket(ws, ctx) {
             entry.settled = true;
             entry.result = result;
             entry.settledAt = Date.now();
-            if (entry.aborted && ledger.get(key) === entry) ledger.delete(key);
+            if (entry.aborted && ledger.get(key) === entry) { entry.result = null; ledger.delete(key); }
+            else scheduleLedgerSweep(ledger, replayWindowMs);
           });
           ledger.set(key, entry);
           evictLedgerEntries(ledger, replayWindowMs);
@@ -589,6 +613,10 @@ async function handleChannelSocket(ws, ctx) {
         if (delivered) {
           entry.delivered = true;
           entry.deliveredTo.add(channelRef);
+          const now = Date.now();
+          for (const prev of deliveredEntries) {
+            if (prev.aborted || (prev.settled && now - prev.settledAt > replayWindowMs)) deliveredEntries.delete(prev);
+          }
           deliveredEntries.add(entry);
           // The entry is NOT deleted (wave18): sendApp returning true only
           // means the reply entered this socket's buffer — the protocol has

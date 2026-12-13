@@ -159,9 +159,13 @@ class Link {
   get keys() { return this.keysResult?.keys || null; }
   get pcId() { return this.keysResult?.pcId || null; }
 
-  lanAddresses() {
+  lanAddresses({fresh = false} = {}) {
     const port = this.lanServer?.address?.()?.port ?? this.lanPort;
-    return lanCandidates(os.networkInterfaces()).map(address => address + ':' + port);
+    const now = Date.now();
+    if (!fresh && this._lanCache && this._lanCache.port === port && now - this._lanCache.at < 10000) return this._lanCache.list;
+    const list = lanCandidates(os.networkInterfaces()).map(address => address + ':' + port);
+    this._lanCache = {port, at: now, list};
+    return list;
   }
 
   channelCtx() {

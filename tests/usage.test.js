@@ -94,6 +94,28 @@ test('load: missing file starts fresh; wrong shape is treated as corrupt', () =>
   assert.equal(fs.readdirSync(tmp).filter(x => x.startsWith('f.json.corrupt-')).length, 1);
 });
 
+test('formatSummary: a broken tally stays in place and is not reported as zero turns', () => {
+  const file = useFile('report.json');
+  const empty = usage.formatSummary();
+  assert.match(empty, /^今日: ターン 0 /m);
+  assert.equal(fs.existsSync(file), false);
+  fs.writeFileSync(file, '{"days":{}}');
+  assert.equal(usage.formatSummary(), empty);
+
+  for (const bad of ['{"days":', '{"days":[]}']) {
+    fs.writeFileSync(file, bad);
+    const before = fs.statSync(file).mtimeMs;
+    const text = usage.formatSummary();
+    assert.match(text, /利用記録は読めませんでした/);
+    assert.doesNotMatch(text, /今日:|直近7日:/);
+    assert.equal(text.split('\n').at(-1), empty.split('\n').at(-1), 'limits are independent of the tally');
+    assert.equal(usage.formatSummary(), text);
+    assert.equal(fs.readFileSync(file, 'utf8'), bad);
+    assert.equal(fs.statSync(file).mtimeMs, before);
+    assert.deepEqual(fs.readdirSync(tmp).filter(n => n.startsWith('report.json')), ['report.json']);
+  }
+});
+
 test('formatSummary: Japanese block with today, last7 and limits (the real plan usage is formatPlan)', () => {
   useFile('g.json');
   delete process.env.MUSER_DAILY_TURN_LIMIT;
@@ -247,4 +269,84 @@ test('windows: a store written before the windows existed seeds its total from t
   usage.record({usage: {inputTokens: 100, outputTokens: 2}});
   assert.equal(usage.summary().allTime.realInTokens, 600);
   assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).totals.realInTokens, 600, 'and the seeded total is what gets saved');
+});
+
+test('providers: own-model replies tally apart from Muse, today / 7 days / all time', () => {
+  const f = useFile('providers.json');
+  usage.record({providerUsage: {id: 'openuncensored', label: 'OpenUncensored', model: 'deepseek-v4.1-flash', inputTokens: 51909, outputTokens: 666, cachedTokens: 28723, cacheCreatedTokens: 23186, cost: 0.00743907}});
+  usage.record({providerUsage: {id: 'openuncensored', label: 'OpenUncensored', model: 'deepseek-v4.1-flash', inputTokens: 1000, outputTokens: 10, cachedTokens: 900, cacheCreatedTokens: 100, cost: 0.0002}});
+  const raw = JSON.parse(fs.readFileSync(f, 'utf8'));
+  const bucket = {in: 52909, out: 676, turns: 2, cachedIn: 29623, createdIn: 23286, cost: 0.00763907, label: 'OpenUncensored', model: 'deepseek-v4.1-flash'};
+  assert.deepEqual(raw.days[usage.dayKey()].providers, {openuncensored: bucket});
+  assert.deepEqual(raw.totals.providers, {openuncensored: bucket}, 'the running total carries the same bucket');
+  assert.equal(raw.providerSince, usage.dayKey());
+  assert.equal(raw.days[usage.dayKey()].realInTokens, undefined, 'never mixed into the Muse real tokens');
+  assert.equal(raw.totals.realInTokens, 0);
+  const s = usage.summary();
+  assert.equal(s.providers.length, 1);
+  assert.equal(s.providers[0].label, 'OpenUncensored');
+  assert.deepEqual(s.providers[0].today, bucket);
+  assert.deepEqual(s.providers[0].last7, bucket);
+  assert.deepEqual(s.providers[0].allTime, bucket);
+  const text = usage.formatSummary();
+  assert.match(text, /自前のモデル（この PC の記録）/);
+  assert.match(text, / {2}OpenUncensored · deepseek-v4\.1-flash/);
+  assert.match(text, /今日: 52\.9k 入（キャッシュ 29\.6k・作成 23\.3k）\/ 676 出 · \$0\.008（2 ターン）/);
+  assert.match(text, /累計: 52\.9k 入（キャッシュ 29\.6k・作成 23\.3k）\/ 676 出 · \$0\.008（2 ターン）/);
+});
+
+test('providers: unreported cache/cost stays absent, a later report makes the sum partial', () => {
+  useFile('providers-absent.json');
+  usage.record({providerUsage: {id: 'a100', label: 'A100', model: 'qwen', inputTokens: 1000, outputTokens: 50}});
+  let p = usage.summary().providers[0];
+  assert.equal('cachedIn' in p.allTime, false, 'not reported is not zero');
+  assert.equal('cost' in p.allTime, false);
+  assert.match(usage.formatSummary(), /今日: 1k 入 \/ 50 出（1 ターン）/, 'plain line, no cache or cost invented');
+  usage.record({providerUsage: {id: 'a100', label: 'A100', model: 'qwen', inputTokens: 1000, outputTokens: 50, cachedTokens: 800, cost: 0.001, costEstimated: true}});
+  p = usage.summary().providers[0];
+  assert.equal(p.allTime.cachedIn, 800);
+  assert.equal(p.allTime.cachedPartial, true, 'the first reply reported no cache');
+  assert.equal(p.allTime.costPartial, true);
+  assert.equal(p.allTime.costEstimated, true);
+  assert.match(usage.formatSummary(), /今日: 2k 入（キャッシュ 800 以上）\/ 100 出 · 約\$0\.001以上（2 ターン）/);
+  // Junk is ignored rather than tallied: no id, or a Muse-style string cost.
+  usage.record({providerUsage: {inputTokens: 5, outputTokens: 5}});
+  usage.record({providerUsage: {id: 'a100', inputTokens: 0, outputTokens: 0, cost: 'unavailable'}});
+  p = usage.summary().providers[0];
+  assert.equal(p.allTime.turns, 3);
+  assert.equal(p.allTime.cost, 0.001, 'the string cost added nothing');
+});
+
+test('providers: 7 days comes from the day buckets, all time from the running total', () => {
+  const f = useFile('providers-windows.json');
+  const ago = n => { const d = new Date(); d.setDate(d.getDate() - n); return usage.dayKey(d); };
+  const day = providers => ({turns: 0, toolCalls: 0, inChars: 0, outChars: 0, providers});
+  fs.writeFileSync(f, JSON.stringify({version: 1, updatedAt: null, providerSince: ago(40),
+    days: {
+      [ago(40)]: day({ou: {in: 9000, cachedIn: 8000, out: 90, cost: 0.009, turns: 9, label: 'OU'}}),
+      [ago(3)]: day({ou: {in: 2000, cachedIn: 1500, out: 20, cost: 0.002, turns: 2, label: 'OU'}}),
+      [ago(0)]: day({ou: {in: 1000, cachedIn: 900, out: 10, cost: 0.001, turns: 1, label: 'OU'}}),
+    },
+    totals: {realInTokens: 0, realOutTokens: 0, providers: {ou: {in: 12000, cachedIn: 10400, out: 120, cost: 0.012, turns: 12, label: 'OU'}}}}));
+  const p = usage.summary().providers[0];
+  assert.equal(p.today.in, 1000);
+  assert.equal(p.last7.in, 3000, 'the 40-day-old bucket is outside the week');
+  assert.equal(p.last7.cost, 0.003);
+  assert.equal(p.allTime.in, 12000, 'all time is the running total, not the kept days');
+  assert.equal(usage.summary().providerSince, ago(40));
+});
+
+test('providers: no own-model record, no section; English follows the UI language', () => {
+  useFile('providers-none.json');
+  usage.record({turns: 1});
+  assert.deepEqual(usage.summary().providers, []);
+  assert.doesNotMatch(usage.formatSummary(), /自前のモデル/);
+  usage.record({providerUsage: {id: 'ou', label: 'OU', model: 'm', inputTokens: 1000, outputTokens: 10, cachedTokens: 900, cost: 0.001}});
+  const i18n = require('../src/i18n');
+  i18n.setLang('en');
+  try {
+    const text = usage.formatSummary();
+    assert.match(text, /Your own models \(this PC's record\)/);
+    assert.match(text, /Today: 1k in \(900 cached\) \/ 10 out · \$0\.001 \(1 turns\)/);
+  } finally { i18n.setLang('ja'); }
 });

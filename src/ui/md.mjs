@@ -89,6 +89,16 @@ const HOLD = String.fromCharCode(0xe000), HOLD_END = String.fromCharCode(0xe001)
 // they can never be mistaken for a placeholder this function created.
 const HOLD_ESC = String.fromCharCode(0xe002);
 const HELD = new RegExp(HOLD + '([0-9]+)' + HOLD_END, 'g');
+// A code span closes only on a run exactly as long as its opener.
+function spanClose(s, opener, n) {
+  for (let j = opener + n; j < s.length;) {
+    if (s[j] !== '`') { j++; continue; }
+    let m = 0; while (s[j + m] === '`') m++;
+    if (m === n) return j;
+    j += m;
+  }
+  return -1;
+}
 export function inline(src) {
   const spans = [];
   const escaped = String(src).split(HOLD).join(HOLD + HOLD_ESC).split(HOLD_END).join(HOLD_END + HOLD_ESC);
@@ -106,13 +116,7 @@ export function inline(src) {
     }
     if (ch !== '`') { s += ch; i++; continue; }
     let n = 0; while (escaped[i + n] === '`') n++;
-    let close = -1;
-    for (let j = i + n; j < escaped.length;) {
-      if (escaped[j] !== '`') { j++; continue; }
-      let m = 0; while (escaped[j + m] === '`') m++;
-      if (m === n) { close = j; break; }
-      j += m;
-    }
+    const close = spanClose(escaped, i, n);
     if (close < 0) { s += '`'.repeat(n); i += n; continue; }
     let content = escaped.slice(i + n, close).replace(/\n/g, ' ');
     if (content.length > 1 && content.startsWith(' ') && content.endsWith(' ') && content.trim() !== '') content = content.slice(1, -1);
@@ -127,18 +131,28 @@ export function inline(src) {
   });
   return restored.split(HOLD + HOLD_ESC).join(HOLD).split(HOLD_END + HOLD_ESC).join(HOLD_END);
 }
-function format(s) {
+function emphasis(s) {
   return s
     .replace(/\*\*([^*]+)\*\*/g, (_, x) => c.bold(x))
     .replace(/__([^_]+)__/g, (_, x) => c.bold(x))
     .replace(/~~([^~]+)~~/g, (_, x) => c.strike(x))
     .replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?=[^*\w]|$)/g, (_, a, x) => a + c.italic(x))
-    .replace(/(^|[^A-Za-z0-9_])_([^_\s][^_]*)_(?=[^A-Za-z0-9_]|$)/g, (_, a, x) => a + c.italic(x))
-    // Link URLs may contain one level of balanced parentheses (e.g. Wikipedia titles).
-    // The link text may not contain '[' either: with ']' absent, [^\]]+ rescanned to
-    // end-of-line from every '[', making a long bracket run quadratic (deep #209).
-    // Excluding '[' fails each stray bracket immediately instead.
-    .replace(/\[([^\]\[]{1,200})\]\((https?:(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, t, u) => c.under(t) + c.faint(' ' + u));
+    .replace(/(^|[^A-Za-z0-9_])_([^_\s][^_]*)_(?=[^A-Za-z0-9_]|$)/g, (_, a, x) => a + c.italic(x));
+}
+// Only the label is Markdown. Protect the whole link from surrounding
+// emphasis so paths such as /__init__.py are shown exactly as written.
+// Restore these before the code spans, which a label can itself contain.
+const HELD_LINK = new RegExp(HOLD + 'L([0-9]+)' + HOLD_END, 'g');
+function format(s) {
+  if (!s.includes('](')) return emphasis(s);
+  const links = [];
+  // One level of balanced parentheses in URLs; exclude '[' from the label
+  // so runs of stray brackets don't rescan the rest of the line (deep #209).
+  const held = s.replace(/\[([^\]\[]{1,200})\]\((https?:(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, label, url) => {
+    links.push(c.under(emphasis(label)) + c.faint(' ' + url));
+    return HOLD + 'L' + (links.length - 1) + HOLD_END;
+  });
+  return emphasis(held).replace(HELD_LINK, (_, i) => links[i]);
 }
 
 // Tabs inside a code block expand to a 2-column tab stop before rendering:
@@ -207,6 +221,11 @@ export function createMd(width) {
         return {prefix: c.faint('│ '), text: c.code(expandTabs(src)), code: true};
       }
       const f = /^\s*(`{3,}|~{3,})\s*([\w+-]*)/.exec(src);
+      // A complete leading backtick span is inline, not a multiline fence.
+      // Preserve its content and any text after it without changing state.
+      if (f && f[1][0] === '`' && spanClose(src.trimStart(), 0, f[1].length) >= 0) {
+        return {prefix: '', text: inlineCached(src)};
+      }
       if (f) { r.fence = f[1]; return {prefix: c.faint('╭─ ') , text: c.faint(f[2] || 'code')}; }
       let m;
       if ((m = /^(#{1,6})\s+(.*)$/.exec(src))) { const inner = inlineCached(m[2]); return {prefix: '', text: c.bold(m[1].length <= 2 ? c.accent(inner) : inner)}; }

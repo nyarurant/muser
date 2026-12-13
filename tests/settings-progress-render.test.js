@@ -73,10 +73,11 @@ test('the settings menu renders a header where the genre changes', async () => {
   let out = await show(Live, {s: ctrl.get()}, 100);
   assert.match(out, /作業の進め方/, 'the first genre header leads the list');
   assert.match(out, /上限と使用量/, 'the second genre header is in the first window too');
-  assert.match(out, /エージェント上限/, 'the rows still render under their header');
-  // Scrolled to a display row, the window still leads with that genre's header.
+  // 2026-12-12: the genres open folded; the heading under the cursor lists what it holds.
+  assert.match(out, /エージェント上限/, 'the first genre names its rows');
+  // The display genre open and the cursor on one of its rows: it shows under its heading.
   const m = ctrl.get().menu, i = m.options.findIndex(o => o.value === 'color');
-  ctrl.set({menu: {...m, index: i}});
+  ctrl.set({menu: {...m, index: i, groupCursor: null, openGroups: [m.options[i].group]}});
   out = await show(Live, {s: ctrl.get()}, 100);
   assert.match(out, /表示/, 'the display genre header leads the scrolled window');
   assert.match(out, /色を使う/);

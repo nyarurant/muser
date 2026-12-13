@@ -18,11 +18,11 @@ function scratch() {
     data: fs.mkdtempSync(path.join(os.tmpdir(), 'muser-fix2-data-')),
   };
 }
-function runBin(args, {env = {}, input, timeout = 30000, dirs} = {}) {
+function runBin(args, {env = {}, input, timeout = 30000, dirs, cwd} = {}) {
   const d = dirs || scratch();
   const e = {...process.env, MUSER_LANG: 'ja', MUSER_CLIENT: '', USERPROFILE: d.home, HOME: d.home, LOCALAPPDATA: d.data, ...env};
   if (env.MUSER_LANG === null) delete e.MUSER_LANG;
-  const r = spawnSync(process.execPath, [BIN, ...args], {encoding: 'utf8', timeout, env: e, input});
+  const r = spawnSync(process.execPath, [BIN, ...args], {encoding: 'utf8', timeout, env: e, input, cwd});
   return {status: r.status, stdout: r.stdout || '', stderr: r.stderr || '', dirs: d};
 }
 const lastJsonLine = out => JSON.parse(out.trim().split('\n').filter(Boolean).pop());
@@ -36,6 +36,21 @@ test('fix2-cli #29: -- <command-name> starts a conversation, not the subcommand'
     assert.doesNotMatch(r.stdout, /利用状況|Muser Server は動いていません/, word + ' did not run as a subcommand');
   }
 });
+
+for (const lang of ['ja', 'en']) {
+  test('demo: redirected streams point back to the offline demo (' + lang + ')', t => {
+    const opts = {...statusOptions(t), env: {MUSER_LANG: lang, MUSER_DIRECT: '', MUSER_NO_UPDATE_CHECK: '1'}};
+    const demo = runBin(['demo'], opts);
+    assert.equal(demo.status, 1);
+    assert.equal(demo.stdout, '');
+    assert.match(demo.stderr, /`muser demo`/);
+    assert.match(demo.stderr, lang === 'ja' ? /パイプやリダイレクト/ : /pipes or redirection/);
+    assert.doesNotMatch(demo.stderr, /muser exec/);
+    const prompt = runBin(['--', 'demo'], opts);
+    assert.equal(prompt.status, 1);
+    assert.match(prompt.stderr, /muser exec/);
+  });
+}
 
 // --- first audit #30: --session / --continue are refused where they mean nothing
 test('fix2-cli #30: session flags are refused by doctor/logout/usage, kept by exec', () => {
@@ -73,6 +88,25 @@ test('fix2-cli #31: extra words after subcommands are refused', () => {
   }
 });
 
+for (const lang of ['ja', 'en']) {
+  test('agent-skill: help and bad arguments show how to check just Codex (' + lang + ')', t => {
+    const dirs = scratch();
+    t.after(() => { for (const d of Object.values(dirs)) fs.rmSync(d, {recursive: true, force: true}); });
+    const env = {MUSER_LANG: lang, MUSER_NO_UPDATE_CHECK: '1', APPDATA: dirs.home,
+      CODEX_HOME: path.join(dirs.home, '.codex'), CLAUDE_CONFIG_DIR: path.join(dirs.home, '.claude')};
+    const run = (...args) => runBin(['agent-skill', ...args], {dirs, env, cwd: dirs.home});
+    const help = run('--help'), bad = run('codex');
+    assert.equal(help.status, 0);
+    assert.equal(bad.status, 1);
+    for (const text of [help.stdout, bad.stderr]) assert.match(text, /muser agent-skill status codex/);
+    const status = run('status', 'codex');
+    assert.equal(status.status, 0, status.stderr);
+    assert.match(status.stdout, /^Codex  /);
+    assert.doesNotMatch(status.stdout, /^Claude Code  /m);
+    assert.deepEqual(fs.readdirSync(dirs.home), []);
+  });
+}
+
 // --- fifth c2-3: exec --status --json is JSON even when there is no run
 test('fix2-cli c2-3: exec --status --json with no run prints JSON, exit 5', () => {
   const r = runBin(['exec', '--status', '--json']);
@@ -92,6 +126,141 @@ test('fix2-cli c2-3: exec --status --json with no run prints JSON, exit 5', () =
   fs.writeFileSync(file, JSON.stringify({version: 1, state: 'done', exit: 0, ok: true, pid: process.pid}));
   const ok = runBin(['exec', '--status', file, '--json'], {dirs});
   assert.equal(ok.status, 0); assert.equal(JSON.parse(ok.stdout).state, 'done');
+});
+
+function statusOptions(t) {
+  const dirs = scratch();
+  t.after(() => { for (const d of Object.values(dirs)) fs.rmSync(d, {recursive: true, force: true}); });
+  return {dirs, cwd: dirs.home, input: ''};
+}
+
+test('log: restored UTF-8 BOM + CRLF keeps even a single turn discoverable', t => {
+  const opts = statusOptions(t), dir = path.join(opts.dirs.data, 'muser', 'worklog');
+  fs.mkdirSync(dir, {recursive: true});
+  const turn = {event: 'turn', session: 'restored', text: '最初の頼み'};
+  const bytes = Buffer.from('\uFEFF' + JSON.stringify(turn) + '\r\n');
+  const file = path.join(dir, 'restored.jsonl');
+  fs.writeFileSync(file, bytes);
+  const list = runBin(['log', '--json'], opts), detail = runBin(['log', 'restored', '--json'], opts);
+  assert.equal(list.status, 0, list.stderr);
+  const [row] = JSON.parse(list.stdout);
+  assert.deepEqual([row.title, row.turns, row.events, row.badLines], [turn.text, 1, 1, 0]);
+  assert.equal(detail.status, 0, detail.stderr);
+  assert.deepEqual(JSON.parse(detail.stdout), [turn]);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});
+
+test('log: restored CR-only lines preserve text and count broken and foreign records separately', t => {
+  const dir = statusOptions(t).dirs.data, file = path.join(dir, 'mine.jsonl');
+  const turn = {session: 'mine', event: 'turn', text: 'before\uFEFFafter'};
+  const reply = {session: 'mine', event: 'reply', text: '完了'};
+  const bytes = Buffer.from([JSON.stringify(turn), '{broken', JSON.stringify({...turn, session: 'other'}),
+    '\uFEFF' + JSON.stringify(turn), JSON.stringify(reply)].join('\r'));
+  fs.writeFileSync(file, bytes);
+  const rows = require('../src/worklog').Worklog.read('mine', dir);
+  assert.deepEqual(rows, [turn, reply]);
+  assert.equal(rows.badLines, 2, 'only one BOM at the beginning of the file is ignored');
+  assert.equal(rows.foreignLines, 1);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});
+
+test('exec preflight: a missing option value cannot swallow the JSON error flag', t => {
+  const opts = statusOptions(t);
+  for (const flag of ['--session', '--cd', '--status-file']) {
+    const r = runBin(['exec', '--status', flag, '--json'], opts);
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.startsWith('muser: ' + flag + ' '), r.stderr);
+    assert.equal(r.stdout.trim().split('\n').length, 1);
+    assert.deepEqual(JSON.parse(r.stdout), {type: 'result', ok: false, error: r.stderr.trim().slice('muser: '.length)});
+  }
+});
+
+test('exec preflight: JSON after a literal boundary stays text, not an output flag', t => {
+  const opts = statusOptions(t);
+  for (const tail of [[], ['--', '--json']]) {
+    const r = runBin(['exec', '--status', '--session', ...tail], opts);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /--session/);
+    assert.equal(r.stdout, '');
+  }
+  const plain = runBin(['exec', '--status', '--session', 'fixture-id'], opts);
+  assert.equal(plain.status, 5);
+  assert.match(plain.stdout, /^gone · /);
+});
+
+test('exec --status: restored failure with a UTF-8 BOM takes precedence over an older success', t => {
+  const opts = statusOptions(t), dir = path.join(opts.dirs.data, 'muser', 'exec');
+  fs.mkdirSync(dir, {recursive: true});
+  const older = path.join(dir, '20261101-120000-1.json'), newer = path.join(dir, '20261102-120000-2.json');
+  const failure = {version: 1, state: 'failed', exit: 1, ok: false, error: '新しい\uFEFF失敗'};
+  const bytes = Buffer.from('\uFEFF' + JSON.stringify(failure) + '\r\n');
+  fs.writeFileSync(older, JSON.stringify({state: 'done', exit: 0, ok: true}));
+  fs.writeFileSync(newer, bytes);
+  for (const ref of [[], [newer]]) {
+    const r = runBin(['exec', '--status', ...ref, '--json'], opts);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), failure);
+  }
+  assert.deepEqual(fs.readFileSync(newer), bytes);
+  // The default lookup used by reports and the ordinary reader stay strict.
+  const probe = "const s = require(process.argv[1]); console.log(s.latest());";
+  const r = spawnSync(process.execPath, ['-e', probe, require.resolve('../src/exec-status')],
+    {env: {...process.env, LOCALAPPDATA: opts.dirs.data, HOME: opts.dirs.home, USERPROFILE: opts.dirs.home}, encoding: 'utf8', timeout: 30000});
+  assert.equal(r.stdout.trim(), older);
+  assert.throws(() => require('../src/exec-status').read(newer), SyntaxError);
+});
+
+test('exec --status: a single leading BOM does not relax status validation', t => {
+  const opts = statusOptions(t), file = path.join(opts.dirs.home, 'report.json');
+  const done = JSON.stringify({state: 'done', exit: 0});
+  for (const [text, state] of [['\uFEFF' + done, 'gone'], ['[' + done + ']', 'gone'],
+    ['{"version":9,"state":"done","exit":0}', 'dead'], ['{broken', 'gone']]) {
+    fs.writeFileSync(file, '\uFEFF' + text);
+    const r = runBin(['exec', '--status', file, '--json'], opts);
+    assert.equal(r.status, 5, r.stdout + r.stderr);
+    assert.equal(JSON.parse(r.stdout).state, state);
+  }
+});
+
+test('exec --status: an empty optional path reads the latest run and never creates a run', t => {
+  const opts = statusOptions(t), folder = path.join(opts.dirs.data, 'muser', 'exec');
+  fs.mkdirSync(folder, {recursive: true});
+  const name = '20261130-120000-100.json';
+  const done = {version: 1, state: 'done', exit: 2, reply: 'original'};
+  fs.writeFileSync(path.join(folder, name), JSON.stringify(done));
+  for (const args of [['--status', '--json'], ['--status=', '--json'], ['--status', '', '--json'], ['--status', '--json', '']]) {
+    const r = runBin(['exec', ...args], opts);
+    assert.deepEqual(fs.readdirSync(folder), [name], r.stdout + r.stderr);
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), done);
+    assert.equal(fs.readFileSync(path.join(folder, name), 'utf8'), JSON.stringify(done));
+  }
+});
+
+test('exec --status: no runs means gone, not a write to a supplied --status-file', t => {
+  const opts = statusOptions(t), file = path.join(opts.dirs.home, 'prior.json');
+  const prior = JSON.stringify({version: 1, state: 'done', exit: 0, reply: 'preserve me'});
+  fs.writeFileSync(file, prior);
+  const r = runBin(['exec', '--status', '', '--status-file', file, '--json'], opts);
+  assert.equal(fs.readFileSync(file, 'utf8'), prior);
+  assert.equal(r.status, 5, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).state, 'gone');
+});
+
+test('exec --status: -h and -V are flags; explicit and dash-prefixed filenames still work', t => {
+  const opts = statusOptions(t);
+  const done = {version: 1, state: 'done', exit: 2, reply: 'named file'};
+  for (const name of ['-h', '-V', '-report.json']) fs.writeFileSync(path.join(opts.dirs.home, name), JSON.stringify(done));
+  for (const [flag, pattern] of [['-h', /muser exec --status/], ['-V', /^\d+\.\d+\.\d+/]]) {
+    const r = runBin(['exec', '--status', flag], opts);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, pattern);
+  }
+  for (const args of [['--status=-h', '--json'], ['--status', '-report.json', '--json'], ['--status', '--json', '-report.json']]) {
+    const r = runBin(['exec', ...args], opts);
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), done);
+  }
 });
 
 // --- deep c3 #3: a cp932 stdin prompt is decoded, not mangled into U+FFFD

@@ -93,37 +93,10 @@ const keyName = {
     '[Z': 'tab',
 };
 export const nonAlphanumericKeys = [...Object.values(keyName), 'backspace'];
-const isShiftKey = (code) => {
-    return [
-        '[a',
-        '[b',
-        '[c',
-        '[d',
-        '[e',
-        '[2$',
-        '[3$',
-        '[5$',
-        '[6$',
-        '[7$',
-        '[8$',
-        '[Z',
-    ].includes(code);
-};
-const isCtrlKey = (code) => {
-    return [
-        'Oa',
-        'Ob',
-        'Oc',
-        'Od',
-        'Oe',
-        '[2^',
-        '[3^',
-        '[5^',
-        '[6^',
-        '[7^',
-        '[8^',
-    ].includes(code);
-};
+const SHIFT_KEYS = new Set(['[a', '[b', '[c', '[d', '[e', '[2$', '[3$', '[5$', '[6$', '[7$', '[8$', '[Z']);
+const CTRL_KEYS = new Set(['Oa', 'Ob', 'Oc', 'Od', 'Oe', '[2^', '[3^', '[5^', '[6^', '[7^', '[8^']);
+const isShiftKey = (code) => SHIFT_KEYS.has(code);
+const isCtrlKey = (code) => CTRL_KEYS.has(code);
 // Kitty keyboard protocol: CSI codepoint [: shifted-key [: base-layout-key]] ; modifiers [: eventType] [; text-as-codepoints] u
 const kittyKeyRe = /^\x1b\[(\d+)(?::\d*(?::\d+)?)?(?:;(\d*)(?::(\d+))?(?:;([\d:]+))?)?u$/;
 // Kitty-enhanced special keys: CSI number [; modifiers [: eventType]] {letter|~}

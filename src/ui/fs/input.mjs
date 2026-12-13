@@ -9,6 +9,7 @@ import {createInputParser} from './input-parser.mjs';
 import parseKeypress, {nonAlphanumericKeys} from './parse-keypress.mjs';
 
 const MOUSE = /^\x1b\[<(\d+);(\d+);(\d+)([mM])$/;
+const NON_ALNUM_SET = new Set(nonAlphanumericKeys);
 
 // The same mapping as Ink's useInput (ink/build/hooks/use-input.js), so a key means the same
 // on both screens.
@@ -25,7 +26,7 @@ export function toKey(sequence) {
   if (keypress.isKittyProtocol) input = keypress.isPrintable ? (keypress.text ?? keypress.name) : '';
   else if (keypress.ctrl) input = keypress.name === 'space' ? ' ' : (keypress.name ?? '');
   else input = keypress.sequence;
-  if (!keypress.isKittyProtocol && nonAlphanumericKeys.includes(keypress.name)) input = '';
+  if (!keypress.isKittyProtocol && NON_ALNUM_SET.has(keypress.name)) input = '';
   if (input.startsWith('\x1b')) input = input.slice(1);
   if (!keypress.isKittyProtocol && input.length === 1 && /[A-Z]/.test(input)) key.shift = true;
   return {input, key};

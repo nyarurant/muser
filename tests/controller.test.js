@@ -128,6 +128,49 @@ test('↑↓ in the @ list re-render, so the highlight visibly moves', async () 
   assert.equal(renders, 1);
 });
 
+async function completionControllers() {
+  const {Controller, COMMANDS} = await import('../src/ui/controller.mjs');
+  const {RemoteController} = await import('../src/ui/remote-controller.mjs');
+  const local = new Controller({agent: new FakeAgent(process.env.LOCALAPPDATA), museName: 'm', version: 't', onExit() {}});
+  const remote = new RemoteController({client: {request() { assert.fail('unexpected request'); }}, sessionId: 's', version: 't'});
+  remote._allSlash = COMMANDS.map(([name]) => name);
+  for (const ctrl of [local, remote]) {
+    ctrl.history = ['previous prompt'];
+    ctrl.submit = () => assert.fail('Tab must not submit');
+  }
+  return [local, remote];
+}
+
+test('Tab starts at the highlighted slash command and cycles from there', async () => {
+  for (const ctrl of await completionControllers()) {
+    ctrl.setText('/re');
+    ctrl.key('', {downArrow: true});
+    for (const expected of ['/reload', '/resume', '/reload']) {
+      ctrl.key('', {tab: true});
+      assert.equal(ctrl.get().text, expected);
+      assert.equal(ctrl.get().pos, expected.length);
+    }
+    ctrl.setText('/resume');
+    ctrl.key('', {tab: true});
+    assert.equal(ctrl.get().text, '/resume', 'an exact match is left alone');
+    assert.deepEqual(ctrl.history, ['previous prompt']);
+  }
+});
+
+test('Tab starts at the highlighted file, quoting names and preserving the suffix', async t => {
+  t.mock.method(require('../src/mentions'), 'complete', () => ['app.md', 'apple pie.md', 'april/']);
+  for (const ctrl of await completionControllers()) {
+    ctrl.setText('see @ap|tail', 7);
+    ctrl.key('', {upArrow: true});
+    for (const expected of ['see @april/', 'see @app.md ', 'see @"apple pie.md" ']) {
+      ctrl.key('', {tab: true});
+      assert.equal(ctrl.get().text, expected + '|tail');
+      assert.equal(ctrl.get().pos, expected.length);
+    }
+    assert.deepEqual(ctrl.history, ['previous prompt']);
+  }
+});
+
 test('slash candidates: down arrow chooses, enter completes it, history is not touched', async () => {
   const {Controller} = await import('../src/ui/controller.mjs');
   const ctrl = new Controller({agent: new FakeAgent(process.cwd()), museName: 'm', version: 't', onExit() {}});
@@ -333,12 +376,15 @@ function accountCtrl(agent) {
 }
 const notesWith = (ctrl, re) => ctrl.get().entries.filter(e => e.type === 'note' && re.test(e.lines.join('\n')));
 
-test('/account opens a picker over the pool; an account without a login explains itself', async () => {
+test('/account opens a picker over the pool; an account without a login is finished in place', async () => {
   const accounts = require('../src/accounts');
   const second = accounts.add('Menu Second');
   try {
     const dir = fs2.mkdtempSync(require('node:path').join(os.tmpdir(), 'muser-acct-menu-'));
-    const ctrl = await accountCtrl(accountAgent(dir));
+    const agent = accountAgent(dir);
+    const ctrl = await accountCtrl(agent);
+    const repaired = [];
+    ctrl.accountRepairImpl = async id => { repaired.push(id); return {account: second}; };
     await ctrl.accountCommand('');
     const menu = ctrl.get().menu;
     assert.ok(menu, 'a picker opens');
@@ -347,7 +393,10 @@ test('/account opens a picker over the pool; an account without a login explains
     ctrl.set({menu: {...menu, index: 1}});
     ctrl.key('', {return: true});
     assert.equal(ctrl.get().menu, null, 'the pick closes the menu');
-    assert.equal(notesWith(ctrl, /ログインしていません/).length, 1, 'the missing login is explained, with the remedy');
+    await untilState(() => repaired.length && !ctrl.addingAccount);
+    assert.deepEqual(repaired, [second.id], 'the login and registration run for the picked account');
+    assert.equal(agent.switched.length, 0, 'no switch to an account that cannot connect yet');
+    clearTimeout(ctrl.flashTimer);
   } finally { accounts.remove(second.id); }
 });
 
@@ -949,6 +998,36 @@ test('recovery: up/down move the caret between lines of a multi-line draft', asy
   assert.equal(ctrl.get().pos, 5, 'down returns to the same column');
 });
 
+test('recovery: up can reach an empty first line to insert a heading above the draft', async () => {
+  const {Controller} = await import('../src/ui/controller.mjs');
+  const ctrl = new Controller({agent: new FakeAgent(process.cwd()), museName: 'm', version: 't', onExit() {}});
+  ctrl.key('\n', {}); // ctrl+j leaves the first line blank
+  ctrl.key('本文', {});
+  ctrl.key('', {upArrow: true});
+  ctrl.key('見出し', {});
+  assert.equal(ctrl.get().text, '見出し\n本文');
+  assert.equal(ctrl.get().pos, '見出し'.length);
+});
+
+test('recovery: Home, ctrl+a and up stay on an empty first line', async () => {
+  const {Controller} = await import('../src/ui/controller.mjs');
+  const ctrl = new Controller({agent: new FakeAgent(process.cwd()), museName: 'm', version: 't', onExit() {}});
+  ctrl.setText('\n\n本文');
+  ctrl.key('', {upArrow: true});
+  assert.equal(ctrl.get().pos, 1);
+  ctrl.key('', {upArrow: true});
+  assert.equal(ctrl.get().pos, 0);
+  for (const [input, key] of [['', {home: true}], ['a', {ctrl: true}], ['', {upArrow: true}]]) {
+    ctrl.key(input, key);
+    assert.equal(ctrl.get().pos, 0);
+  }
+  ctrl.key('', {downArrow: true});
+  assert.equal(ctrl.get().pos, 1);
+  ctrl.key('', {downArrow: true});
+  assert.equal(ctrl.get().pos, 2);
+  assert.equal(ctrl.get().text, '\n\n本文');
+});
+
 test('recovery: clearing a recalled history entry resets history browsing', async () => {
   const {Controller} = await import('../src/ui/controller.mjs');
   const ctrl = new Controller({agent: new FakeAgent(process.cwd()), museName: 'm', version: 't', onExit() {}});
@@ -1216,6 +1295,25 @@ test('resume todos come from the newest turn that recorded any, not only the las
     await ctrl.showResumed({id: 'fake-179', title: 'chat', turns: 0});
     assert.deepEqual(ctrl.get().todos, mine, 'a remote last turn with todos:[] does not erase the list');
   } finally { transcript.forResume = orig; }
+});
+
+test('resume todos: a null slot keeps the live display and /todos usable without changing saved tasks', async t => {
+  const {Controller} = await import('../src/ui/controller.mjs');
+  const {drawLive} = await import('../src/ui/fs/draw/live/index.mjs');
+  const {strip} = await import('../src/ui/fs/select.mjs');
+  const agent = new FakeAgent(process.cwd());
+  const ctrl = new Controller({agent, museName: 'm', version: 't', onExit() {}});
+  const todos = [null, {content: 'next', status: 'in_progress'}, {content: 'old', status: 'unknown'}, {content: 'done', status: 'completed'}];
+  const before = JSON.stringify(todos);
+  t.mock.method(require('../src/sessions'), 'transcript', () => [{user: 'sample', reply: 'offline', todos}]);
+  await ctrl.showResumed({id: 'fixture-todos', turns: 1}, {startup: true});
+  const live = drawLive(ctrl.get(), {ctrl, W: 79, cols: 80, rows: 30});
+  assert.deepEqual(live.lines.slice(1, 5).map(l => strip(l).trim()), ['☐', '◼ next', '☐ old', '☒ done']);
+  ctrl.slash('/todos');
+  const panel = ctrl.get().panel;
+  assert.deepEqual(panel.rows.map(row => strip(row.text).trim()), ['☐', '◼ next', '☐ old', '☒ done']);
+  assert.match(panel.hint, /1 \/ 4/);
+  for (const value of [todos, agent.ctx.todos, ctrl.get().todos]) assert.equal(JSON.stringify(value), before);
 });
 
 test('resume shows an automatic continuation body kept as user text as a short label (app-ui)', async () => {
@@ -1634,6 +1732,26 @@ test('ctrl+shift+v and right-click insert clipboard text through paste() (saniti
   } finally { clip.clipboardImages = origImages; clip.clipboardText = origText; }
 });
 
+test('/resume leaves out Claude Code / Codex chats shared from a terminal; a search still opens them', async () => {
+  const sessions = require('../src/sessions');
+  const path = require('node:path');
+  const dir = fs2.mkdtempSync(path.join(os.tmpdir(), 'muser-resume-shared-'));
+  const agent = accountAgent(dir);
+  const mine = sessions.create(dir); sessions.touch(mine, 'my muser chat');
+  const claude = sessions.create(dir, 'claude-cli'); sessions.touch(claude, 'terminal claude zebra');
+  const codex = sessions.create(dir, 'codex-cli'); sessions.touch(codex, 'terminal codex chat');
+  const ctrl = await accountCtrl(agent);
+  ctrl.slash('/resume');
+  const menu = ctrl.get().menu;
+  assert.deepEqual(menu.options.map(o => o.label), ['my muser chat']);
+  assert.match(menu.hint, /ターミナルの Claude Code・Codex の会話 2 件は出していません/);
+  ctrl.key('', {escape: true});
+  ctrl.slash('/resume 1');
+  assert.equal(ctrl.get().menu, null);
+  assert.ok(sessions.sharedFromTerminal(claude) && sessions.sharedFromTerminal(codex) && !sessions.sharedFromTerminal(mine));
+  assert.equal(sessions.search('zebra', {cwd: dir}).length, 1, 'the search still finds the shared chat');
+});
+
 test('/resume pages through the other folders with ← / →, this folder first', async () => {
   const sessions = require('../src/sessions');
   const path = require('node:path');
@@ -1700,4 +1818,173 @@ test('md pieces carry their Markdown source; joined, they are the whole message'
   assert.ok(pieces.every(p => typeof p.src === 'string'), 'every piece names its source');
   assert.equal(pieces[0].first, true);
   assert.equal(pieces.map(p => p.src).join('\n'), full);
+});
+
+test('thinking is written out as it streams: finished lines as thinking-part entries, the open line whole above the working line, a streamed closing entry', async () => {
+  const {Controller} = await import('../src/ui/controller.mjs');
+  const agent = new FakeAgent(process.cwd());
+  const ctrl = new Controller({agent, museName: 'm', version: 't', onExit() {}});
+  const parts = () => ctrl.get().entries.filter(e => e.type === 'thinking-part');
+  agent.emit('thinking', {id: 's1', text: 'First li'});
+  assert.equal(parts().length, 0, 'an unfinished line is not in the scrollback yet');
+  assert.equal(ctrl.get().thinkTail, 'First li');
+  assert.equal(ctrl.get().thinkHead, true, 'the head shows with the open line while nothing is in the scrollback');
+  assert.equal(ctrl.get().activity, '', 'the working line keeps its own word');
+  agent.emit('thinking', {id: 's1', text: 'First line\nSecond'});
+  assert.deepEqual(parts().map(e => [e.text, e.first]), [['First line', true]]);
+  assert.equal(ctrl.get().thinkTail, 'Second');
+  assert.equal(ctrl.get().thinkHead, false);
+  agent.emit('thinking', {id: 's1', text: 'First line\nSecond line\nThird'});
+  agent.emit('thinking', {id: 's1', text: 'First line\nSecond line\nThird line', done: true});
+  assert.deepEqual(parts().map(e => [e.text, e.first]), [['First line', true], ['Second line', false], ['Third line', false]]);
+  const closing = ctrl.get().entries.filter(e => e.type === 'thinking');
+  assert.equal(closing.length, 1);
+  assert.equal(closing[0].streamed, true);
+  assert.equal(closing[0].text, 'First line\nSecond line\nThird line', 'the whole text is still kept');
+  assert.equal(ctrl.get().thinkTail, '');
+  // A long open paragraph is kept whole, not cut to its last 80 characters.
+  const long = 'x'.repeat(300) + ' end';
+  agent.emit('thinking', {id: 's3', text: long});
+  assert.equal(ctrl.get().thinkTail, long);
+  agent.emit('turn-end', {ok: false});
+  assert.equal(ctrl.get().thinkTail, '', 'a turn that ends mid-thought leaves no tail behind');
+  // A thinking that arrives only at the end (no deltas) is one part plus a streamed closing entry.
+  agent.emit('thinking', {id: 's2', text: 'all at once', done: true});
+  assert.deepEqual(parts().slice(-1).map(e => [e.text, e.first]), [['all at once', true]]);
+  assert.equal(ctrl.get().entries.filter(e => e.type === 'thinking').at(-1).streamed, true);
+});
+
+test('a thinking-part draws the head once and its lines faint in both renderers; a streamed thinking entry is only a gap', async () => {
+  const {drawThinkingPart, drawThinking} = await import('../src/ui/fs/draw/entries/thinking.mjs');
+  const strip = s => s.replace(/\x1b\[[0-9;]*m/g, '');
+  assert.deepEqual(drawThinkingPart({text: 'a\nb', first: true}, {cols: 40}).map(strip), ['✻ 考えたこと', '  a', '  b']);
+  assert.deepEqual(drawThinkingPart({text: 'c', first: false}, {cols: 40}).map(strip), ['  c']);
+  assert.deepEqual(drawThinking({text: 'a\nb\nc', streamed: true}, {cols: 40}), ['']);
+});
+
+test('the thinking still being written is drawn whole above the working line, the latest rows when it is very long', async () => {
+  const {thinkingTailLines, THINK_TAIL_ROWS} = await import('../src/ui/fs/draw/live/thinking-tail.mjs');
+  const {drawLive} = await import('../src/ui/fs/draw/live/index.mjs');
+  const strip = s => s.replace(/\x1b\[[0-9;]*m/g, '');
+  assert.deepEqual(thinkingTailLines({thinkTail: 'abcd efgh ijkl', thinkHead: true}, 8).map(strip), ['\u273b \u8003\u3048\u305f\u3053\u3068', '  abcd', '  efgh', '  ijkl']);
+  assert.deepEqual(thinkingTailLines({thinkTail: ''}, 40), []);
+  const many = thinkingTailLines({thinkTail: Array.from({length: 40}, (_, i) => 'w' + i).join(' ')}, 8).map(strip);
+  assert.equal(many.length, THINK_TAIL_ROWS);
+  assert.equal(many[0], '  \u2026');
+  assert.equal(many.at(-1), '  w38 w39', 'the latest rows stay');
+  const live = drawLive({busy: true, turnStart: 1, thinkTail: 'open paragraph', thinkHead: false, entries: []}, {W: 60, cols: 61, now: 1}).lines.map(strip);
+  const at = live.indexOf('  open paragraph');
+  assert.ok(at >= 0, 'the tail is in the live area');
+  assert.ok(live.slice(at + 1).some(l => /esc/.test(l)), 'the working line comes after it');
+  // The classic (Ink) view draws the same rows, and gives them up on a short terminal.
+  const React = (await import('react')).default;
+  const {renderToString} = await import('ink');
+  const {Live} = await import('../src/ui/view.mjs');
+  const {Controller} = await import('../src/ui/controller.mjs');
+  const ctrl = new Controller({agent: new FakeAgent(process.cwd()), museName: 'm', version: 't', onExit() {}});
+  const inkLive = (st, rows) => strip(renderToString(React.createElement(Live, {s: {...ctrl.get(), busy: true, turnStart: Date.now(), ...st}, ctrl, W: 59, rows}), {columns: 60})).replace(/\n+$/, '').split('\n');
+  const words = Array.from({length: 60}, (_, i) => 'w' + i).join(' ');
+  const tall = inkLive({thinkTail: words, thinkHead: true}, 40);
+  assert.ok(tall.includes('\u273b \u8003\u3048\u305f\u3053\u3068') && tall.some(l => l.endsWith('w59')), 'head and latest words in the Ink live area');
+  const short = inkLive({thinkTail: words, thinkHead: true}, 12);
+  assert.ok(short.length <= 12, 'a short terminal is not overrun: ' + short.length + ' rows');
+  assert.ok(short.length < tall.length, 'the tail gave way');
+});
+
+test('/account login <name> finishes an account in place on the add screen; /account remove asks, then removes', async () => {
+  const accounts = require('../src/accounts');
+  const second = accounts.add('Repair Second');
+  let removed = false;
+  try {
+    const dir = fs2.mkdtempSync(require('node:path').join(os.tmpdir(), 'muser-acct-repair-'));
+    const agent = accountAgent(dir);
+    const ctrl = await accountCtrl(agent);
+    const seen = {};
+    let screen = null;
+    ctrl.accountRepairImpl = async (id, {ui, login}) => {
+      seen.id = id; seen.login = login; screen = ctrl.get().addFlow;
+      seen.email = await ui.ask('Muse にログインしているメールアドレス');
+      return {account: second, loggedIn: true, registered: true};
+    };
+    const done = ctrl.accountCommand('login repair second');
+    await untilState(() => ctrl.get().promptFor);
+    await ctrl.submit('me@example.com');
+    await done;
+    assert.equal(seen.id, second.id);
+    assert.equal(seen.login, false, 'no login files yet: the login is not forced, it is simply missing');
+    assert.equal(seen.email, 'me@example.com');
+    assert.ok(screen, 'the flow runs on the add screen');
+    assert.equal(ctrl.get().addFlow, null);
+    assert.equal(notesWith(ctrl, /Repair Second を使えるようにしました/).length, 1);
+    assert.equal(notesWith(ctrl, /muser (login|pc-login)/).length, 0, 'no terminal command is pointed at');
+    // remove: asked first; "やめる" keeps it, "削除する" removes it.
+    let r = ctrl.accountCommand('remove repair second');
+    await untilState(() => ctrl.get().menu);
+    ctrl.set({menu: {...ctrl.get().menu, index: 1}});
+    ctrl.key('', {return: true});
+    await r;
+    assert.ok(accounts.get(second.id), 'kept when the answer is no');
+    r = ctrl.accountCommand('remove repair second');
+    await untilState(() => ctrl.get().menu);
+    ctrl.key('', {return: true});
+    await r;
+    removed = !accounts.get(second.id);
+    assert.ok(removed, 'removed when the answer is yes');
+    clearTimeout(ctrl.flashTimer);
+  } finally { if (!removed) accounts.remove(second.id); }
+});
+
+test('/account <name> to an account without a login points at /account login, never at a terminal command', async () => {
+  const accounts = require('../src/accounts');
+  const second = accounts.add('Pointer Second');
+  try {
+    const dir = fs2.mkdtempSync(require('node:path').join(os.tmpdir(), 'muser-acct-pointer-'));
+    const ctrl = await accountCtrl(accountAgent(dir));
+    await ctrl.accountCommand('pointer');
+    assert.equal(notesWith(ctrl, /`\/account login Pointer Second`/).length, 1);
+    assert.equal(notesWith(ctrl, /`muser /).length, 0);
+    clearTimeout(ctrl.flashTimer);
+  } finally { accounts.remove(second.id); }
+});
+
+test('a repair that hits the token limit says so without a terminal command and offers the token page', async () => {
+  const accounts = require('../src/accounts');
+  const second = accounts.add('Limit Second');
+  try {
+    const dir = fs2.mkdtempSync(require('node:path').join(os.tmpdir(), 'muser-acct-limit-'));
+    const ctrl = await accountCtrl(accountAgent(dir));
+    const opened = [];
+    ctrl.openPageImpl = url => opened.push(url);
+    ctrl.accountRepairImpl = async () => { throw Object.assign(new Error('… `muser pc-login` …'), {code: 'sdk-token-limit', url: 'https://gadgets.muse.ai/settings/sdk-tokens'}); };
+    const done = ctrl.accountCommand('login limit second');
+    await untilState(() => ctrl.get().menu);
+    assert.equal(notesWith(ctrl, /muser pc-login/).length, 0, 'the terminal wording never reaches the chat');
+    assert.equal(notesWith(ctrl, /トークンが上限まで使われています/).length, 1);
+    ctrl.key('', {return: true}); // 管理ページを開く
+    await done;
+    assert.deepEqual(opened, ['https://gadgets.muse.ai/settings/sdk-tokens']);
+    clearTimeout(ctrl.flashTimer);
+  } finally { accounts.remove(second.id); }
+});
+
+test('a repair stopped by an unreadable stored file sets it aside on request and runs again', async () => {
+  const accounts = require('../src/accounts');
+  const second = accounts.add('Broken Second');
+  try {
+    const dir = fs2.mkdtempSync(require('node:path').join(os.tmpdir(), 'muser-acct-broken-'));
+    const ctrl = await accountCtrl(accountAgent(dir));
+    const set = [];
+    let runs = 0;
+    ctrl.storeQuarantine = name => set.push(name);
+    ctrl.accountRepairImpl = async () => { runs++; if (runs === 1) throw Object.assign(new Error('x'), {code: 'store-unreadable', storeName: 'accounts/b/device.enc'}); return {account: second}; };
+    const done = ctrl.accountCommand('login broken second');
+    await untilState(() => ctrl.get().menu);
+    ctrl.key('', {return: true}); // 退避してやり直す
+    await done;
+    await untilState(() => runs === 2 && !ctrl.addingAccount);
+    assert.deepEqual(set, ['accounts/b/device.enc']);
+    assert.equal(runs, 2, 'the repair runs again after the file is set aside');
+    assert.equal(notesWith(ctrl, /Broken Second を使えるようにしました/).length, 1);
+    clearTimeout(ctrl.flashTimer);
+  } finally { accounts.remove(second.id); }
 });

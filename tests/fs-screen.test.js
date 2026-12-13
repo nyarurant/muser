@@ -52,6 +52,39 @@ test('history: scrolling up holds the view while new entries arrive, and scrolli
   assert.equal(v.unseen, 0);
 });
 
+test('history: a page or wheel round trip follows the exact bottom and the next output', async () => {
+  const {History} = await import('../src/ui/fs/history.mjs');
+  for (const delta of [7, 3]) { // PgUp/PgDn at height 9; one wheel step
+    const h = new History(render), entries = entriesOf(25, 1);
+    const before = h.view(entries, 80, 9);
+    h.scroll(-delta, entries, 80, 9);
+    h.view(entries, 80, 9);
+    assert.equal(h.follow, false);
+    h.scroll(delta, entries, 80, 9);
+    assert.deepEqual(h.view(entries, 80, 9), before);
+    assert.equal(h.follow, true, 'the scrolled banner must not cover the final row');
+    entries.push({id: 25, n: 1});
+    const next = h.view(entries, 80, 9);
+    assert.equal(next.lines.at(-1), 'e25.0@80');
+    assert.equal(next.unseen, 0);
+  }
+});
+
+test('history: follow resumes on the final rendered line, not partway through the last entry', async () => {
+  const {History} = await import('../src/ui/fs/history.mjs');
+  const h = new History(render), entries = [{id: 0, n: 8}];
+  h.view(entries, 80, 5);
+  h.scroll(-1, entries, 80, 5);
+  assert.equal(h.view(entries, 80, 5).lines.at(-1), 'e0.6@80');
+  assert.equal(h.follow, false);
+  entries.push({id: 1, n: 0});
+  h.scroll(1, entries, 80, 5);
+  const end = h.view(entries, 80, 5);
+  assert.equal(end.lines.at(-1), 'e0.7@80');
+  assert.equal(h.follow, true, 'an empty trailing entry has no more lines to scroll to');
+  assert.equal(end.unseen, 0);
+});
+
 test('history: scrolling stops at the first line, skips entries that draw nothing, and /clear resets', async () => {
   const {History} = await import('../src/ui/fs/history.mjs');
   const h = new History(render);
@@ -232,6 +265,32 @@ test('frame: the first Esc / Ctrl+C after a drag-select reaches the controller (
   app.unmount();
 });
 
+test('frame: PageUp and PageDown reach the active panel instead of scrolling history behind it', async () => {
+  const {runFullscreen} = await import('../src/ui/fs/app.mjs');
+  const {drawPanelLines} = await import('../src/ui/panel.mjs');
+  const out = new EventEmitter(); out.columns = 80; out.rows = 34; out.write = () => {};
+  const stdin = new EventEmitter(), keys = [];
+  const panel = {title: 'Work log', rows: Array.from({length: 35}, (_, i) => ({t: 'text', text: 'row ' + i}))};
+  const state = {entries: entriesOf(45, 1), panel};
+  const ctrl = {get: () => state, subscribe: () => () => {}, key: (_, key) => keys.push(key)};
+  const renderLive = (s, W) => drawPanelLines(s.panel, {W, rows: out.rows});
+  const app = runFullscreen({ctrl, renderEntry: render, renderLive, out, stdin});
+  try {
+    assert.ok(app.screen.prev.some(line => line.includes('Work log')));
+    stdin.emit('data', '\x1b[6~\x1b[5~');
+    assert.deepEqual(keys.map(k => [k.pageDown, k.pageUp]), [[true, false], [false, true]]);
+    assert.equal(app.history.follow, true);
+    state.menu = {};
+    stdin.emit('data', '\x1b[5~');
+    assert.equal(keys.length, 2, 'a covered panel must not receive a page key');
+    state.menu = state.panel = null;
+    app.history.toBottom();
+    stdin.emit('data', '\x1b[5~');
+    assert.equal(app.history.follow, false, 'without a panel, PageUp still scrolls history');
+    assert.equal(keys.length, 2);
+  } finally { app.unmount(); }
+});
+
 test('frame: swapping the conversation drops the old scroll anchor (master-debug #9)', async () => {
   const {runFullscreen} = await import('../src/ui/fs/app.mjs');
   const {EventEmitter: EE} = require('node:events');
@@ -298,4 +357,138 @@ test('history: rows carry their entry refs, linesBetween walks them, toTop goes 
   assert.deepEqual(h.linesBetween(entries, 80, {idx: 9, off: 1}, {idx: 8, off: 2}).map(r => r.line), ['e8.2@80', 'e9.0@80', 'e9.1@80']);
   h.toTop(entries);
   assert.equal(h.view(entries, 80, 4).lines[0], 'e0.0@80');
+});
+
+test('frame: live drag copies its snapshot and idle Ctrl+C recopies without eating an active interrupt', async () => {
+  const {runFullscreen} = await import('../src/ui/fs/app.mjs');
+  const {EventEmitter} = require('node:events');
+  const out = new EventEmitter(); out.columns = 80; out.rows = 10; out.write = () => {};
+  const stdin = new EventEmitter();
+  const made = [], keys = [];
+  const state = {entries: [], busy: false, agents: []};
+  let live = 'alpha beta';
+  const ctrl = {get: () => state, subscribe: () => () => {}, key: (...args) => keys.push(args)};
+  const app = runFullscreen({ctrl, renderEntry: () => [], renderLive: () => [live], out, stdin, copy: async text => { made.push(text); return true; }});
+  try {
+    stdin.emit('data', '\x1b[<0;1;10M\x1b[<32;5;10M');
+    live = 'wrong result'; app.rerender();
+    await new Promise(r => setTimeout(r, 40));
+    assert.ok(app.screen.prev[9].includes('alpha'));
+    stdin.emit('data', '\x1b[<0;5;10m\x03');
+    assert.deepEqual(made, ['alpha', 'alpha']);
+    state.busy = true;
+    stdin.emit('data', '\x03');
+    assert.equal(keys.length, 1);
+    assert.equal(keys[0][0], 'c');
+  } finally { app.unmount(); }
+});
+
+test('frame: releasing over the scroll banner never copies the line hidden behind it', async () => {
+  const {runFullscreen} = await import('../src/ui/fs/app.mjs');
+  const {strip} = await import('../src/ui/fs/select.mjs');
+  const out = new EventEmitter(); out.columns = 80; out.rows = 10; out.write = () => {};
+  const stdin = new EventEmitter(), copies = [];
+  const state = {entries: entriesOf(25, 1)};
+  const ctrl = {get: () => state, subscribe: () => () => {}, eventRing: {recordRender: () => out.emit('frame')}};
+  const app = runFullscreen({ctrl, renderEntry: render, renderLive: () => ['draft'], out, stdin,
+    copy: async text => { copies.push(text); return true; }});
+  const frame = data => new Promise(resolve => { out.once('frame', resolve); stdin.emit('data', data); });
+  const highlighted = () => app.screen.prev.filter(line => line.includes('\x1b[7m')).map(strip);
+  try {
+    await frame('\x1b[5~'); // PageUp: 8 history lines, scroll banner, draft
+    const visible = app.screen.prev.slice(6, 8);
+    await frame('\x1b[<0;1;7M\x1b[<0;8;9m\x03');
+    assert.deepEqual(highlighted(), visible);
+    assert.deepEqual(copies, [visible.join('\n'), visible.join('\n')], 'release and idle Ctrl+C');
+    // Hold the drag into the live area: the next line now scrolls into view.
+    await frame('\x1b[<0;1;7M\x1b[<32;8;10M');
+    const more = highlighted();
+    stdin.emit('data', '\x1b[<0;8;10m');
+    assert.ok(more.length > visible.length);
+    assert.equal(copies[2], more.join('\n'));
+  } finally { app.unmount(); }
+});
+
+test('selection: double-click finds a word and triple-click selects the displayed line', async () => {
+  const {clickRange} = await import('../src/ui/fs/select.mjs');
+  assert.deepEqual(clickRange('one two', 5), [4, 6]);
+  assert.deepEqual(clickRange('one two', 5, true), [0, 6]);
+});
+
+test('frame: identical output descriptions pick their own row, never the box border after a resize', async () => {
+  const {runFullscreen} = await import('../src/ui/fs/app.mjs');
+  const {drawLive} = await import('../src/ui/fs/draw/live/index.mjs');
+  const out = new EventEmitter(); out.columns = 40; out.rows = 25; out.write = () => {};
+  const stdin = new EventEmitter(), picks = [];
+  const options = ['read  alpha.txt', 'read  beta.txt'].map((label, value) => ({value, label, desc: '1 行'}));
+  const state = {entries: [], queue: ['sample'], menu: {title: 'PC 操作の出力', index: 0, options}};
+  const ctrl = {get: () => state, subscribe: () => () => {}, menuClick: hit => picks.push(hit.i),
+    eventRing: {recordRender: () => out.emit('frame')}};
+  const app = runFullscreen({ctrl, renderEntry: () => [], renderLive: (s, W) => drawLive(s, {ctrl, W, rows: out.rows}),
+    out, stdin, copy: async () => false});
+  const resize = (columns, rows) => new Promise(resolve => {
+    out.columns = columns; out.rows = rows; out.once('frame', resolve); out.emit('resize');
+  });
+  const clickRows = () => {
+    picks.length = 0;
+    for (let y = 1; y <= out.rows; y++) stdin.emit('data', '\x1b[<0;6;' + y + 'M\x1b[<0;6;' + y + 'm');
+    return picks.slice();
+  };
+  try {
+    assert.deepEqual(clickRows(), [0, 0, 1, 1], 'each one-line count belongs to the label above it');
+    await resize(40, 11); // the top of the live area is cut
+    assert.deepEqual(clickRows(), [0, 0, 1, 1]);
+    await resize(40, 8); // only the first label fits, not its description
+    assert.deepEqual(clickRows(), [0]);
+    await resize(80, 25);
+    assert.deepEqual(clickRows(), [0, 1], 'wide rows contain both label and description');
+  } finally { app.unmount(); }
+});
+
+test('frame: clicking a live label activates it, dragging the label selects, and right-click pastes', async () => {
+  const {runFullscreen} = await import('../src/ui/fs/app.mjs');
+  const {footerTargets} = await import('../src/ui/fs/buttons.mjs');
+  const {EventEmitter} = require('node:events');
+  const out = new EventEmitter(); out.columns = 80; out.rows = 10; out.write = () => {};
+  const stdin = new EventEmitter();
+  const state = {entries: [], mode: 'default', busy: false};
+  const label = footerTargets(state)[0][0], copies = [];
+  let activations = 0, pastes = 0;
+  const ctrl = {get: () => state, subscribe: () => () => {}, cycleMode: () => { activations++; }, pasteFromClipboard: () => { pastes++; }};
+  const app = runFullscreen({ctrl, renderEntry: () => [], renderLive: () => [' ' + label], out, stdin, copy: async text => { copies.push(text); return true; }});
+  try {
+    stdin.emit('data', '\x1b[<0;2;10M\x1b[<0;2;10m');
+    assert.equal(activations, 1);
+    stdin.emit('data', '\x1b[<0;2;10M\x1b[<32;5;10M\x1b[<0;5;10m');
+    assert.equal(activations, 1);
+    assert.equal(copies.length, 1);
+    stdin.emit('data', '\x1b[<2;2;10M\x1b[<2;2;10m');
+    assert.equal(pastes, 1);
+  } finally { app.unmount(); }
+});
+
+// Seen 2026-12-13: a `node -e` script spanning lines, as a tool's summary, was drawn as one row
+// with its line breaks in it; the break moved the cursor and the script overwrote the composer's
+// border below, which the next frames did not rewrite because those rows had not changed.
+test('a multi-line command stays on its own row: headers flatten it and the screen never writes a line break', async () => {
+  const {drawTool} = await import('../src/ui/fs/draw/entries/tool.mjs');
+  const {drawRunning} = await import('../src/ui/fs/draw/live/running.mjs');
+  const {drawAgentCards} = await import('../src/ui/fs/draw/live/agent-cards.mjs');
+  const {Screen} = await import('../src/ui/fs/screen.mjs');
+  const cmd = "node -e \"\nconst fs=require('fs');\r\nconst s=fs.readFileSync('app.asar').toString('latin1');\nfor(const n of ['a','b']) console.log(n);\"";
+  const call = {id: 'x', command: 'system.run', params: {command: cmd}, summary: cmd, ok: true, view: {}};
+  const ctx = {W: 119, cols: 120, rows: 40, now: 1700000000000, ctrl: {agent: {cwd: 'C:/x'}}};
+  const rows = [
+    ...drawTool({type: 'tool', call}, ctx),
+    ...drawRunning({running: {call, tail: []}}, ctx),
+    ...drawAgentCards({agents: [{tag: 'a1', type: 'general', title: 'two\nlines', state: 'working', started: ctx.now - 5000, lastTool: 'run ' + cmd, text: ''}]}, ctx),
+  ];
+  for (const r of rows) assert.ok(!/[\r\n]/.test(r), 'a drawn row holds a line break: ' + JSON.stringify(r).slice(0, 120));
+  assert.ok(rows.some(r => r.includes("const fs=require('fs'); const s=")), 'the script is still shown, on one row');
+  let out = '';
+  const screen = new Screen({write: s => { out += s; }, columns: 40, rows: 3});
+  screen.enter(); out = '';
+  screen.draw(['a\nb\r\nc', 'row 2'], null);
+  assert.ok(!/[\r\n]/.test(out), 'the frame writes no line break');
+  assert.ok(out.includes('a b c'));
 });

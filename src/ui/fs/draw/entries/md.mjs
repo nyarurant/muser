@@ -19,18 +19,10 @@
 // so the finished entry and the live preview (draw/live/preview.mjs,
 // the same rule over the rows it draws) each report what they hid.
 import {createRequire} from 'node:module';
-import {c, graphemesOf, hanging, strip, truncateEnd, width} from '../primitives.mjs';
+import {c, hanging, truncateEnd, truncateEndWithHidden, width} from '../primitives.mjs';
 const {t} = createRequire(import.meta.url)('../../../../i18n.js');
 
-// Characters (graphemes of the plain text) that drawing `text` truncated
-// to a body of `bodyW` cells hides: everything truncateEnd does not keep
-// (its trailing '…' is not part of the text, so it is not counted).
-function hiddenChars(text, bodyW) {
-  const body = String(text ?? ' ');
-  if (width(body) <= bodyW) return 0;
-  const kept = Math.max(0, graphemesOf(strip(truncateEnd(body, bodyW))).length - 1);
-  return Math.max(0, graphemesOf(strip(body)).length - kept);
-}
+const trimEnd = line => (line.endsWith(' ') ? line.replace(/ +$/, '') : line);
 
 export function drawMd(e, ctx) {
   const rows = e?.rows || [];
@@ -41,8 +33,14 @@ export function drawMd(e, ctx) {
     const r = rows[i] || {};
     const prefix = (e.first && i === 0 ? '⏺ ' : '  ') + (r.prefix ?? '');
     const wrapMode = r.table ? 'truncate-end' : r.code && !ctx.codeWrap ? 'truncate-end' : 'wrap';
-    if (wrapMode === 'truncate-end') hidden += hiddenChars(r.text || ' ', Math.max(1, ctx.cols - width(prefix)));
-    out.push(...hanging(prefix, r.text || ' ', {width: ctx.cols, wrapMode}));
+    if (wrapMode === 'truncate-end') {
+      const preW = width(prefix);
+      const cut = truncateEndWithHidden(r.text || ' ', Math.max(1, ctx.cols - preW));
+      hidden += cut.hidden;
+      out.push(trimEnd(prefix + cut.text));
+    } else {
+      out.push(...hanging(prefix, r.text || ' ', {width: ctx.cols, wrapMode}));
+    }
   }
   if (hidden > 0) out.push(truncateEnd(' ' + c.faint(t(' … ほか {n} 文字', {n: hidden})), ctx.cols));
   return out;

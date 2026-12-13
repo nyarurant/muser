@@ -14,7 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {t} = require('./i18n');
 
-const READ_TOOLS = ['code.read', 'code.grep', 'code.glob', 'skill.read', 'system.run', 'todo.write', 'progress.report', 'spinner.set', 'mcp.*'];
+const READ_TOOLS = ['code.read', 'code.grep', 'code.glob', 'skill.read', 'system.run', 'todo.write', 'progress.report', 'spinner.set', 'mcp.*', 'web.*'];
 const BUILTIN = {
   general: {description: '何でもやる（既定）', readOnly: false, tools: null,
     prompt: 'You are a general-purpose agent. Complete the task end to end.'},
@@ -123,9 +123,27 @@ function patternCovers(a, x) {
 // notice piled up on the screen each time.
 const warned = new Set();
 function warnOnce(key, text) { if (warned.has(key)) return; warned.add(key); console.error(text); }
+const AGENT_TYPES_CACHE_MAX = 32;
+const agentTypesCache = new Map(); // cwdKey -> {stamp, types}
+function dirStamp(d) {
+  try {
+    const st = fs.statSync(d, {bigint: true});
+    if (!st.isDirectory()) return 'NONE';
+    const names = fs.readdirSync(d).filter(f => f.toLowerCase().endsWith('.md')).sort();
+    let acc = st.ino + ':' + st.mtimeNs + ':' + names.length;
+    for (let i = 0; i < names.length; i++) {
+      try { const fst = fs.statSync(path.join(d, names[i]), {bigint: true}); acc += '|' + names[i] + ':' + fst.size + ':' + fst.mtimeNs; } catch {}
+    }
+    return acc;
+  } catch { return 'NONE'; }
+}
 function load(cwd) {
-  const types = Object.fromEntries(Object.entries(BUILTIN).map(([k, v]) => [k, {...v, builtin: true}]));
   const userDir = path.join(os.homedir(), '.muser', 'agents'), projectDir = path.join(cwd, '.muser', 'agents');
+  const cacheKey = path.resolve(userDir) + '\0' + path.resolve(projectDir);
+  const stamp = dirStamp(userDir) + '\0' + (path.resolve(projectDir) === path.resolve(userDir) ? '' : dirStamp(projectDir));
+  const hit = agentTypesCache.get(cacheKey);
+  if (hit && hit.stamp === stamp) return hit.types;
+  const types = Object.fromEntries(Object.entries(BUILTIN).map(([k, v]) => [k, {...v, builtin: true}]));
   const userNames = new Set();
   for (const dir of [userDir, projectDir]) {
     // Case-insensitive: NTFS does not distinguish Review.MD from review.md, and a
@@ -173,6 +191,8 @@ function load(cwd) {
       if (!fromProject && path.resolve(dir) === path.resolve(userDir)) userNames.add(name);
     }
   }
+  if (agentTypesCache.size >= AGENT_TYPES_CACHE_MAX && !agentTypesCache.has(cacheKey)) agentTypesCache.delete(agentTypesCache.keys().next().value);
+  agentTypesCache.set(cacheKey, {stamp, types});
   return types;
 }
 

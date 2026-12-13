@@ -15,7 +15,7 @@ export function drawWorking(s, ctx) {
   const state = s || {};
   const W = ctx?.W;
   const now = ctx?.now ?? 0;
-  const n = switchValue('motion') ? spinTick(now) : 0;
+  const n = switchValue('motion', ctx?.switches) ? spinTick(now) : 0;
   const what = state.status === 'waiting_for_approval' ? t('Muse 側で承認待ち（muse.ai を確認）') : state.museRunning ? state.museRunning + '…' : state.activity ? state.activity + '…' : state.spinnerWord ? state.spinnerWord + '…' : state.stream?.partial ? spinnerWord(WRITING_WORDS, state.turnStart) : spinnerWord(THINKING_WORDS, state.turnStart);
   // Narrow: column Box, marginTop 1; the first row is a Line (truncate-end),
   // the second a plain Text (wrap). The wide branch of view.mjs uses
@@ -96,7 +96,15 @@ const widestLine = (styled, max) => {
   return w;
 };
 function wideRow(aStyled, bStyled, C) {
-  const bA = widestLine(aStyled, C), bB = widestLine(bStyled, C);
+  const natA = width(aStyled), natB = width(bStyled);
+  // Common fast path: both halves fit on one line without wrapping or shrinking.
+  // Avoids wrapInk x2 + cellsOf x2 + cell-by-cell cellsToString on every 120ms tick.
+  if (natA + natB <= C && !aStyled.includes('\t') && !bStyled.includes('\t') && !aStyled.endsWith(' ') && !bStyled.endsWith(' ')) {
+    const aClosed = aStyled.indexOf('\x1b') === -1 || aStyled.endsWith('\x1b[0m');
+    if (aClosed) return [aStyled + bStyled];
+  }
+  const bA = natA <= C ? natA : widestLine(aStyled, C);
+  const bB = natB <= C ? natB : widestLine(bStyled, C);
   let aW, bLeft, bW;
   if (bA + bB <= C) { aW = bA; bLeft = bA; bW = bB; }
   else { const fA = (bA * C) / (bA + bB); aW = Math.ceil(fA); bLeft = Math.floor(fA); bW = C - bLeft; }

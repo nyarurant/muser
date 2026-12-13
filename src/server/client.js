@@ -42,7 +42,15 @@ const DISCOVERY_RECHECK_MS = 5000;
 // per connection that ends (a drop that will be retried, and the final close),
 // so a caller can tell "the link went down" apart from "events are flowing":
 // any onEvent after an onClose means the link recovered.
-function sseStream(info, path, {onEvent, onClose, idleMs} = {}) {
+// target: where the Server is now — a plain {port, token} (it then never moves; the old
+// shape), or the client's shared holder {get(), refresh()} so a restarted Server found by
+// a request or by this stream is where both go next.
+// onMissing (2026-12-12): the stream's conversation is not on the Server it just moved to
+// (a restarted Server hosts only what it reopened; an empty conversation was never saved).
+// Called then, at most once per DISCOVERY_RECHECK_MS; it answers the events path to use
+// (the same conversation opened again, or a new one) or null to wait. A 404 from the SAME
+// Server (the conversation was closed there) is not this case: it stays stopped as #66.
+function sseStream(target, path, {onEvent, onClose, idleMs, onMissing} = {}) {
   const idleLimit = typeof idleMs === 'number' && idleMs > 0 ? idleMs : STREAM_IDLE_MS;
   let closed = false;
   let attempt = 0;
@@ -59,14 +67,12 @@ function sseStream(info, path, {onEvent, onClose, idleMs} = {}) {
   // starts as the caller's info and moves only when the discovery file
   // comes to name a different port/token (a restarted Server). Re-reading
   // is a plain file read — cheap, and it never touches the old target.
-  let current = info;
+  const holder = typeof target?.get === 'function' ? target : sharedTarget(target);
   let firstAttempt = true;
-  const refreshInfo = () => {
-    let fresh = null;
-    try { fresh = discovery.readServer(); } catch {}
-    if (fresh && (fresh.port !== current.port || fresh.token !== current.token)) { current = fresh; return true; }
-    return false;
-  };
+  // The Server events last flowed from. A 404 from any other one (a restarted Server — found
+  // by this stream or by one of the client's requests) means "not reopened there yet".
+  let flowedFrom = holder.get();
+  const refreshInfo = attempted => holder.refresh(attempted);
 
   // Frames are separated by a blank line; inside a frame, `data:` lines join
   // with '\n' (a JSON payload may be split across them), ':' lines are the
@@ -92,10 +98,12 @@ function sseStream(info, path, {onEvent, onClose, idleMs} = {}) {
     while (!closed) {
       let reported = false;
       let permanent = false; // #66: a 401/403/404 will never heal by retrying the same target
+      let missing = false;
       const reportClose = () => { if (!reported) { reported = true; try { onClose?.(); } catch {} } };
       // A retry re-reads discovery first (wave18): the Server may have
       // been restarted under a new port/token during the backoff.
       if (firstAttempt) firstAttempt = false; else refreshInfo();
+      const current = holder.get();
       let idleTimer = null;
       try {
         controller = new AbortController();
@@ -118,6 +126,7 @@ function sseStream(info, path, {onEvent, onClose, idleMs} = {}) {
         });
         if (!res.ok || !res.body) {
           if (res && (res.status === 401 || res.status === 403 || res.status === 404)) permanent = true;
+          if (res && res.status === 404) missing = true;
           throw new Error('events answered ' + res.status);
         }
         // #66: the backoff used to reset here, on accept, so a server that
@@ -147,6 +156,7 @@ function sseStream(info, path, {onEvent, onClose, idleMs} = {}) {
             // other event still resets it at once, as does a long-lived stream's drop.
             const snapshot = event && (event.kind === 'state' || event.kind === 'server');
             if (!snapshot || Date.now() - connectedAt >= SNAPSHOT_RESET_MS) attempt = 0;
+            flowedFrom = current;
             try { onEvent?.(event); } catch {}
           });
           // What is left in the buffer is one unterminated frame: bound it (c25 #9).
@@ -163,10 +173,20 @@ function sseStream(info, path, {onEvent, onClose, idleMs} = {}) {
         // come to while we wait. Poll it (file reads only — the refused
         // target is never hit again) until it points elsewhere, then
         // fall through to the backoff and reconnect to the new target.
-        let moved = refreshInfo();
-        while (!closed && !moved) {
+        // A 404 on a Server this stream has moved to: the conversation is not open there.
+        // Ask the caller to open it again (or a new one) before waiting on the file.
+        const reopen = async () => {
+          if (!missing || sameTarget(current, flowedFrom) || typeof onMissing !== 'function') return false;
+          let next = null;
+          try { next = await onMissing(); } catch {}
+          if (typeof next !== 'string' || !next) return false;
+          path = next;
+          return true;
+        };
+        let go = refreshInfo(current) || await reopen();
+        while (!closed && !go) {
           await sleep(DISCOVERY_RECHECK_MS);
-          if (!closed) moved = refreshInfo();
+          if (!closed) go = refreshInfo(current) || await reopen();
         }
         if (closed) break;
       }
@@ -185,18 +205,58 @@ function sseStream(info, path, {onEvent, onClose, idleMs} = {}) {
   };
 }
 
+function sameTarget(a, b) { return a.port === b.port && a.token === b.token; }
+
+// Compare against the server that actually refused this attempt. Another
+// request or stream can already have moved the shared target by the time
+// this response arrives, even when discovery has no further change.
+function sharedTarget(info) {
+  let current = info;
+  return {
+    get: () => current,
+    refresh(attempted = current) {
+      let fresh = null;
+      try { fresh = discovery.readServer(); } catch {}
+      if (fresh && typeof fresh.port === 'number' && typeof fresh.token === 'string' && !sameTarget(fresh, current)) current = fresh;
+      return !sameTarget(attempted, current);
+    },
+  };
+}
+
+// A request that never reached the Server: refused on a port nobody listens on any more.
+function notDelivered(e) {
+  if (e?.unconfirmed) return false;
+  const code = e?.cause?.code || e?.code;
+  return code === 'ECONNREFUSED';
+}
+
 function createClient(info) {
   if (!info || typeof info.port !== 'number' || typeof info.token !== 'string') {
     throw new Error('createClient needs the server info from discovery ({port, token, ...})');
   }
+  const target = sharedTarget(info);
   return {
-    info,
-    request(method, path, body) { return discovery.request(info, method, path, body); },
+    get info() { return target.get(); },
+    // 2026-12-12: requests used to go to the port the window started with for good, so after
+    // `muser server stop` + a new Server every send failed ("fetch failed") while only the
+    // stream moved. A request refused there (never delivered), or answered 401 by a Server
+    // that has a new token, follows the discovery file once and is sent again.
+    async request(method, path, body) {
+      const attempted = target.get();
+      let r;
+      try { r = await discovery.request(attempted, method, path, body); }
+      catch (e) {
+        if (notDelivered(e) && target.refresh(attempted)) return discovery.request(target.get(), method, path, body);
+        throw e;
+      }
+      if (r?.status === 401 && target.refresh(attempted)) return discovery.request(target.get(), method, path, body);
+      return r;
+    },
     events(sessionId, handlers) {
       const path = sessionId ? '/api/s/' + encodeURIComponent(sessionId) + '/events' : '/api/events';
-      return sseStream(info, path, handlers);
+      return sseStream(target, path, handlers);
     },
-    serverEvents(handlers) { return sseStream(info, '/api/server/events', handlers); },
+    serverEvents(handlers) { return sseStream(target, '/api/server/events', handlers); },
   };
 }
 

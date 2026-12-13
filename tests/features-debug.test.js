@@ -226,7 +226,7 @@ test('finding 27: the node_modules junction stays out of the worktree diff', (t)
   assert.ok(!gitIn(wtDir, ['diff', '--cached', '--name-only']).includes('node_modules'), 'nothing of node_modules is staged');
 });
 
-test('finding 33: an item left running by a dead run is queued again and reported', async (t) => {
+test('finding 33: an item left running by a dead run is reported without replaying uncertain work', async (t) => {
   const repo = makeGitRepo(t);
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'muser-fdbg-on-'));
   t.after(() => fs.rmSync(baseDir, {recursive: true, force: true}));
@@ -236,10 +236,11 @@ test('finding 33: an item left running by a dead run is queued again and reporte
   overnightQ.saveQueue(queue, {baseDir});
   let ran = 0;
   const report = await overnightR.runOvernight({baseDir, runner: async () => { ran++; return {ok: true, tokens: 1, questions: []}; }, statusesFn: async () => [], checkPower: () => null});
-  assert.equal(ran, 1, 'the stuck item runs');
+  assert.equal(ran, 0, 'even legacy records without a worktree could already have issued commands');
   assert.equal(report.recovered, 1);
-  assert.equal(report.items[0].status, 'done');
-  assert.ok(overnightR.formatReport(report).some(l => l.includes('待ちに戻しました')), 'the recovery is in the morning report');
+  assert.equal(report.items[0].status, 'blocked');
+  assert.equal(overnightQ.loadQueue({baseDir}).items[0].status, 'blocked');
+  assert.ok(overnightR.formatReport(report).some(l => l.includes('再実行せず保留')), 'the recovery is in the morning report');
 });
 
 test('finding 34: account allowance is re-read before each task, not once a night', async (t) => {

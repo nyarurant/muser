@@ -176,6 +176,14 @@ test('command checks reject failed/background/unrelated commands and reruns inva
   assert.equal(focus.endRound().continue, true);
 });
 
+test('a run that goes to the background records the Focus that started it as its owner', () => {
+  const shared = new Map();
+  const owner = new Focus('Start the server', {sharedBackground: shared}); owner.beginRound();
+  owner.observe(command('npm run dev'), {ok: true, payload: {shell_id: 'bg7'}});
+  assert.equal(shared.get('bg7')?.focusId, owner.id);
+  assert.equal(shared.get('bg7')?.command, 'npm run dev');
+});
+
 test('changes after verification invalidate evidence; manual checks stop for user confirmation', () => {
   const focus = new Focus('Verify'); focus.beginRound(); focus.plan(plan);
   const proof = focus.observe(read, {ok: true}); focus.checkpoint(check('met', [proof]));

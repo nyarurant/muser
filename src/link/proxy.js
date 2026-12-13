@@ -66,9 +66,9 @@ function createProxy({port, token, host = '127.0.0.1', requestTimeoutMs = REQUES
           if (!raw.length) { resolve({status: res.statusCode, body: null, contentType}); return; }
           const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
           let binary = !!ct && !ct.startsWith('text/') && ct !== 'image/svg+xml' && !ct.includes('json') && !ct.includes('xml') && ct !== 'application/javascript' && ct !== 'application/x-www-form-urlencoded';
-          if (!binary) { try { new TextDecoder('utf-8', {fatal: true}).decode(raw); } catch { binary = true; } }
+          let text = null;
+          if (!binary) { try { text = new TextDecoder('utf-8', {fatal: true}).decode(raw); } catch { binary = true; } }
           if (binary) { resolve({status: res.statusCode, body: raw.toString('base64'), contentType, bodyEncoding: 'base64'}); return; }
-          const text = raw.toString('utf8');
           let parsed = null;
           if (text) { try { parsed = JSON.parse(text); } catch { parsed = text; } }
           resolve({status: res.statusCode, body: parsed, contentType});

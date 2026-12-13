@@ -318,6 +318,12 @@ function makeGap({dropped, error} = {}) { return {event: 'gap', dropped: dropped
 // conversation, and a queue is otherwise lost when the process ends
 // inside the batch window (FLUSH_DELAY_MS).
 const live = new Set();
+// Per-file metadata caches for prune() keyed by file path and (size|mtimeMs):
+// completed past worklogs never change, so repeat prunes skip re-reading
+// hundreds of MB of immutable .jsonl files from disk.
+const PRUNE_META_CACHE_MAX = 2048;
+const pruneAgeCache = new Map();
+const pruneRefsCache = new Map();
 
 class Worklog {
   constructor({sessionId, dir = WORKLOG_DIR, enabled = true, enabledFn = null, retentionDays = RETENTION_DAYS, maxTotalBytes = MAX_TOTAL_BYTES} = {}) {
@@ -336,6 +342,10 @@ class Worklog {
     this.lastPruneAt = 0; // when this instance last ran the retention sweep (wave 18 thinning, see pruneIfDue)
     this.drainedBytes = 0; // bytes this instance has drained since that sweep
     live.add(this);
+  }
+  close() {
+    try { this.flush(); } catch {}
+    live.delete(this);
   }
   enabledNow() {
     try { return this.enabledFn ? !!this.enabledFn() : !!this.enabled; } catch { return true; }
@@ -484,7 +494,20 @@ class Worklog {
       for (const f of fs.readdirSync(this.dir)) {
         if (!f.endsWith('.jsonl')) continue;
         const p = path.join(this.dir, f);
-        try { const s = fs.statSync(p); if (s.isFile()) { files.push({p, size: s.size, mtimeMs: s.mtimeMs, ageMs: contentAgeMs(p, s.mtimeMs)}); logSnap.set(f, s.size + '|' + s.mtimeMs); } else { unreadableLog = true; logSnap.set(f, 'NONFILE'); } } catch { unreadableLog = true; logSnap.set(f, 'ERR'); /* skip this entry only */ }
+        try {
+          const s = fs.statSync(p);
+          if (s.isFile()) {
+            const sig = s.size + '|' + s.mtimeMs;
+            let ageMs = pruneAgeCache.get(p);
+            if (!ageMs || ageMs.sig !== sig) {
+              ageMs = {sig, val: contentAgeMs(p, s.mtimeMs)};
+              if (pruneAgeCache.size >= PRUNE_META_CACHE_MAX) pruneAgeCache.delete(pruneAgeCache.keys().next().value);
+              pruneAgeCache.set(p, ageMs);
+            }
+            files.push({p, sig, size: s.size, mtimeMs: s.mtimeMs, ageMs: ageMs.val});
+            logSnap.set(f, sig);
+          } else { unreadableLog = true; logSnap.set(f, 'NONFILE'); }
+        } catch { unreadableLog = true; logSnap.set(f, 'ERR'); /* skip this entry only */ }
       }
       // The newest log mtime at snapshot time, for the GC's pending-writer
       // guard below: a blob NEWER than every log in the folder may belong
@@ -526,11 +549,19 @@ class Worklog {
       const refsOf = new Map(); // kept entry -> the blob hashes its lines name
       let complete = true;
       for (const x of kept) {
+        const cached = pruneRefsCache.get(x.p);
+        if (cached && cached.sig === x.sig) {
+          refsOf.set(x, cached.refs);
+          continue;
+        }
         const ref = new Set();
         let text = '';
         try { text = fs.readFileSync(x.p, 'utf8'); } catch { complete = false; refsOf.set(x, ref); continue; }
         for (const m of text.matchAll(/"beforeHash":"([0-9a-f]{64})"/g)) ref.add(m[1]);
-        refsOf.set(x, ref);
+        const list = [...ref];
+        if (pruneRefsCache.size >= PRUNE_META_CACHE_MAX) pruneRefsCache.delete(pruneRefsCache.keys().next().value);
+        pruneRefsCache.set(x.p, {sig: x.sig, refs: list});
+        refsOf.set(x, list);
       }
       const refCount = new Map(); // hash -> how many surviving logs reference it
       for (const x of kept) for (const n of refsOf.get(x)) refCount.set(n, (refCount.get(n) || 0) + 1);
@@ -575,7 +606,12 @@ class Worklog {
       // rules — it appears/disappears between the snapshots, and while it
       // sits there it is newer than every log — so a sweep can no longer
       // delete the temp from under another window's rename.
-      if (complete && !unreadableLog) {
+      const gcCandidates = (complete && !unreadableLog) ? blobNames.filter(n => {
+        if (referenced.has(n)) return false;
+        const mt = blobMtimes.get(n);
+        return mt !== undefined && mt <= newestLogMtimeMs;
+      }) : [];
+      if (gcCandidates.length) {
         let stable = true;
         try {
           const nowLogs = new Map();
@@ -597,10 +633,7 @@ class Worklog {
             else for (const [name, sig] of blobSnap) if (nowBlobs.get(name) !== sig) { stable = false; break; }
           }
         } catch { stable = false; /* a folder that cannot be re-read is not proven stable */ }
-        if (stable) for (const n of blobNames) {
-          if (referenced.has(n)) continue;
-          const mt = blobMtimes.get(n);
-          if (mt === undefined || mt > newestLogMtimeMs) continue; // pending-writer guard (see above)
+        if (stable) for (const n of gcCandidates) {
           try { fs.unlinkSync(path.join(blobDir, n)); } catch {}
         }
       }
@@ -653,7 +686,9 @@ class Worklog {
       try { expectId = decodeId(path.basename(String(file)).replace(/\.jsonl$/, '')); } catch { expectId = null; }
     }
     const parsedLines = [];
-    for (const line of String(text).split('\n')) {
+    // Like restored transcripts, a re-saved log can have a UTF-8 BOM and
+    // CRLF or CR line endings. Only the very first BOM is a file marker.
+    for (const line of String(text).replace(/^\uFEFF/, '').split(/\r\n|\r|\n/)) {
       if (!line.trim()) continue;
       let parsed;
       try { parsed = JSON.parse(line); } catch { badLines++; continue; }
@@ -700,7 +735,7 @@ class Worklog {
         edits: entries.filter(e => e.event === 'edit').length,
         gaps: entries.filter(e => e.event === 'gap').reduce((n, e) => n + (e.dropped | 0), 0),
         firstAt: entries[0]?.at || null, lastAt: entries[entries.length - 1]?.at || null,
-        title: firstTurn ? String(firstTurn.text || '').split('\n')[0].slice(0, 80) : '',
+        title: firstTurn ? cutHead(String(firstTurn.text || '').split('\n')[0], 80) : '',
       });
     }
     return rows.sort((a, b) => b.updated - a.updated);

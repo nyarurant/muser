@@ -294,7 +294,7 @@ test('run: an account that cannot connect is swapped once for another; the real 
   seedQueue(baseDir, repo, ['task one']);
   const statuses = async () => [{id: 'a', percentUsed: 10, available: true}, {id: 'b', percentUsed: 50, available: true}];
   const used = [];
-  const runner = async ({account}) => { used.push(account); return account === 'a' ? {ok: false, error: 'Muse に接続できませんでした (HTTP 502)。', tokens: 0} : {ok: true, reply: 'done', tokens: 10}; };
+  const runner = async ({account}) => { used.push(account); return account === 'a' ? {ok: false, beforeStart: true, error: 'Muse に接続できませんでした (HTTP 502)。', tokens: 0} : {ok: true, reply: 'done', tokens: 10}; };
   const report = await R.runOvernight({baseDir, runner, statusesFn: statuses, checkPower: noPower});
   assert.deepEqual(used, ['a', 'b']);
   assert.equal(report.items[0].status, 'done');
@@ -306,7 +306,7 @@ test('run: a named account is not swapped, and the failure says why', async () =
   seedQueue(baseDir, repo, ['task one']);
   const statuses = async () => [{id: 'a', percentUsed: 10, available: true}, {id: 'b', percentUsed: 50, available: true}];
   const used = [];
-  const runner = async ({account}) => { used.push(account); return {ok: false, error: 'Muse に接続できませんでした (HTTP 502)。', tokens: 0}; };
+  const runner = async ({account}) => { used.push(account); return {ok: false, beforeStart: true, error: 'Muse に接続できませんでした (HTTP 502)。', tokens: 0}; };
   const report = await R.runOvernight({baseDir, runner, statusesFn: statuses, checkPower: noPower, account: 'a'});
   assert.deepEqual(used, ['a']);
   assert.equal(report.items[0].status, 'failed');
@@ -352,7 +352,9 @@ test('wave15 queue lock: two processes adding at once lose nothing', async () =>
   const {spawn} = require('node:child_process');
   const child = tag => new Promise((resolve, reject) => {
     const script = 'const Q=require(' + JSON.stringify(path.join(__dirname, '..', 'src', 'overnight', 'queue.js')) + ');' +
-      'for(let i=0;i<20;i++) Q.updateQueue(q=>Q.addItem(q,{prompt:' + JSON.stringify(tag) + '+"-"+i,cwd:' + JSON.stringify(repo) + '}),{baseDir:' + JSON.stringify(baseDir) + '});';
+      // As `overnight add` does: the folder's git check before the lock, only load-add-save under it.
+      'const ok=require(' + JSON.stringify(path.join(__dirname, '..', 'src', 'worktree-pool.js')) + ').isGitRepo({repoDir:' + JSON.stringify(repo) + '});if(!ok)throw Error("not a repo");' +
+      'for(let i=0;i<20;i++) Q.updateQueue(q=>Q.addItem(q,{prompt:' + JSON.stringify(tag) + '+"-"+i,cwd:' + JSON.stringify(repo) + '},{skipGitCheck:true}),{baseDir:' + JSON.stringify(baseDir) + '});';
     const c = spawn(process.execPath, ['-e', script], {windowsHide: true});
     let err = ''; c.stderr.on('data', d => { err += d; });
     c.on('error', reject); c.on('close', code => code === 0 ? resolve() : reject(new Error('child ' + tag + ' exited ' + code + ': ' + err)));

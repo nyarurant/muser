@@ -144,7 +144,9 @@ test('setup-contact: cancelling at the code prompt saves nothing', async () => {
   assert.equal(store.map.has(contactFileFor(file)), false, 'no contact entry after a cancel');
 });
 
-test('setup-contact: the next registration is asked with the saved contact as initial', async () => {
+// 2026-12-11 spec change: a remembered contact is used as it is (no prompt, no Enter); the
+// screen names it masked. A send that fails on it re-asks as before.
+test('setup-contact: the next registration sends the code to the saved contact without asking', async () => {
   const store = fakeStore();
   const file = nextFile();
   const first = loginWeb();
@@ -153,10 +155,12 @@ test('setup-contact: the next registration is asked with the saved contact as in
   // contact stays: the same store, the device entry removed.
   store.map.delete(file);
   const second = loginWeb();
-  const run = loginUi(['taro@example.com', '654321']);
+  const run = loginUi(['654321']);
   await pcLogin(second.web, run.ui, {file, store});
-  assert.equal(contactAsks(run.asks).length, 1);
-  assert.equal(contactAsks(run.asks)[0].initial, 'taro@example.com', 'initial carries the saved contact');
+  assert.equal(contactAsks(run.asks).length, 0, 'not asked again');
+  assert.equal(second.counts.send_otp, 1, 'the code went out');
+  const masked = require('../src/pc-login').maskContact('taro@example.com');
+  assert.ok(run.infos.some(x => x.includes(masked)), 'the screen names the remembered contact, masked');
 });
 
 test('setup-contact: clackUi passes initial to p.text as initialValue', async () => {
@@ -189,7 +193,7 @@ async function waitFor(flow, pred, label) {
 const waitPrompt = (flow, kind) => waitFor(flow, st => !!st.prompt && (!kind || st.prompt.kind === kind), 'prompt ' + (kind || ''));
 const noLogin = {needs: async () => ({login: false, device: true}), login: async () => { throw new Error('login must not run'); }};
 
-test('setup-contact: httpUi puts the saved contact in prompt.initial, and nowhere else in state', async () => {
+test('setup-contact: httpUi with a saved contact goes straight to the code prompt; the full contact is never in state', async () => {
   const store = fakeStore();
   const file = nextFile();
   store.map.set(contactFileFor(file), {contact: 'taro@example.com'});
@@ -199,13 +203,8 @@ test('setup-contact: httpUi puts the saved contact in prompt.initial, and nowher
   let st = await waitPrompt(flow, 'confirm');
   flow.answer({promptId: st.prompt.id, value: true});
   st = await waitPrompt(flow, 'text');
-  assert.equal(st.phase, 'contact');
-  assert.equal(st.prompt.initial, 'taro@example.com', 'prompt.initial carries the saved contact');
-  const json = JSON.stringify(st);
-  assert.equal(json.split('taro@example.com').length - 1, 1, 'the full contact appears exactly once in state: prompt.initial only');
-  flow.answer({promptId: st.prompt.id, value: 'taro@example.com'});
-  st = await waitPrompt(flow, 'text');
-  assert.equal(st.phase, 'code');
+  assert.equal(st.phase, 'code', 'no contact prompt');
+  assert.ok(!JSON.stringify(st).includes('taro@example.com'), 'the full contact is not in state');
   assert.equal(st.prompt.initial, null, 'the code prompt has no initial');
   flow.answer({promptId: st.prompt.id, value: '654321'});
   await startP;
@@ -255,9 +254,11 @@ test('setup-contact: contacts are remembered per account', async () => {
   assertSavedContact(store.map.get('setup-contact-acct-a/contact.enc'), 'a@example.com'); // wave 8: {contact, savedAt}
   assertSavedContact(store.map.get('setup-contact-acct-b/contact.enc'), 'b@example.com'); // wave 8: {contact, savedAt}
   store.map.delete(fileA);
-  const run = loginUi(['a@example.com', '111111']);
+  const run = loginUi(['111111']);
   await pcLogin(loginWeb().web, run.ui, {file: fileA, store});
-  assert.equal(contactAsks(run.asks)[0].initial, 'a@example.com', 'account A gets its own contact back, not B');
+  const {maskContact} = require('../src/pc-login');
+  assert.ok(run.infos.some(x => x.includes(maskContact('a@example.com'))), 'account A uses its own contact, not B');
+  assert.ok(!run.infos.some(x => x.includes(maskContact('b@example.com'))));
 });
 
 test('setup-contact: logout removes the remembered default-account contact', () => {
@@ -296,4 +297,46 @@ test('setup-contact: the real store keeps the contact encrypted on disk', async 
   assert.ok(raw.length > 0, 'the contact file exists in the store folder');
   assert.ok(!raw.includes(Buffer.from('real@example.com')), 'the contact is not in the file in plain text');
   assertSavedContact(realStore.load(contactFile), 'real@example.com'); // wave 8: {contact, savedAt}
+});
+
+// 2026-12-11: an account added before contacts were remembered had none; the registration reads the
+// account's contact points from Meta's Accounts Center in its Edge profile and sends there unasked.
+test('setup-contact: with nothing remembered, the contact read from Meta Accounts Center is used without asking', async () => {
+  const store = fakeStore();
+  const file = nextFile();
+  const {web, counts} = loginWeb();
+  const run = loginUi(['654321']);
+  let read = 0;
+  await pcLogin(web, run.ui, {file, store, profile: 'C:\\profile', metaContact: async ({profile}) => { read++; assert.equal(profile, 'C:\\profile'); return {ok: true, contacts: ['hanako@example.com', '+819000000000']}; }});
+  assert.equal(read, 1);
+  assert.equal(contactAsks(run.asks).length, 0);
+  assert.equal(counts.send_otp, 1);
+  assertSavedContact(store.map.get(contactFileFor(file)), 'hanako@example.com');
+});
+
+test('setup-contact: a page that cannot be read falls back to asking; a remembered contact is not replaced by it', async () => {
+  const store = fakeStore();
+  const file = nextFile();
+  const run = loginUi(['taro@example.com', '654321']);
+  await pcLogin(loginWeb().web, run.ui, {file, store, profile: 'C:\\profile', metaContact: async () => ({ok: false, reason: 'not-signed-in'})});
+  assert.equal(contactAsks(run.asks).length, 1, 'asked as before');
+  store.map.delete(file);
+  let read = 0;
+  const again = loginUi(['654321']);
+  await pcLogin(loginWeb().web, again.ui, {file, store, profile: 'C:\\profile', metaContact: async () => { read++; return {ok: true, contacts: ['other@example.com']}; }});
+  assert.equal(read, 0, 'a remembered contact is used; the page is not read');
+});
+
+test('setup-contact: typing other at the code prompt sends to the next contact point, and that one is remembered', async () => {
+  const store = fakeStore();
+  const file = nextFile();
+  const sent = [];
+  const {web} = loginWeb();
+  const orig = web.nativeRequest;
+  web.nativeRequest = async (scope, route, body) => { if (route.endsWith('/send_otp')) sent.push(JSON.stringify(body)); return orig(scope, route, body); };
+  const run = loginUi(['other', '654321']);
+  await pcLogin(web, run.ui, {file, store, profile: 'C:\\p', metaContact: async () => ({ok: true, contacts: ['first@example.com', 'second@example.com']})});
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /second@example\.com/);
+  assertSavedContact(store.map.get(contactFileFor(file)), 'second@example.com');
 });

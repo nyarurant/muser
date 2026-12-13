@@ -92,11 +92,11 @@ test('/lang: a language argument is applied in this process AND still forwarded;
     assert.equal(i18n.lang(), 'ja', 'tests pin Japanese at setup');
     await ctrl.submit('/lang en');
     assert.equal(i18n.lang(), 'en', 'the client window switches at once');
-    assert.deepEqual(client.posts('/api/s/sess-1/send').at(-1).body, {text: '/lang en'}, 'still forwarded to the server');
+    assert.deepEqual(client.posts('/api/s/sess-1/send').at(-1).body, {text: '/lang en', panels: true}, 'still forwarded to the server');
     i18n.setLang('ja');
     await ctrl.submit('/lang');
     assert.equal(i18n.lang(), 'ja', 'a bare /lang (the server menu) leaves the local language alone');
-    assert.deepEqual(client.posts('/api/s/sess-1/send').at(-1).body, {text: '/lang'});
+    assert.deepEqual(client.posts('/api/s/sess-1/send').at(-1).body, {text: '/lang', panels: true});
     await ctrl.submit('/lang 日本語');
     assert.equal(i18n.lang(), 'ja', 'the Japanese spellings map too');
   } finally { i18n.setLang('ja'); ctrl.stop(); }

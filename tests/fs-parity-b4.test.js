@@ -46,6 +46,7 @@ function entryCase(name, e, ctrl, opts = {}) {
 
 // --- todos (TodoRow) ---------------------------------------------------------
 entryCase('todos: one pending item', {type: 'todos', todos: [{content: '牛乳を買う', status: 'pending'}]}, {});
+entryCase('todos: null slot in history', {type: 'todos', todos: [null, {content: '次の項目', status: 'in_progress'}]}, {});
 entryCase('todos: mixed statuses', {type: 'todos', todos: [
   {content: '終わった仕事', status: 'completed'},
   {content: '今やっている仕事', status: 'in_progress'},

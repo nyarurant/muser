@@ -72,16 +72,22 @@ async function statuses({plans = true} = {}) {
     const probeFile = probeFileFor(files.web);
     try {
       let device = false;
-      if (!deviceUnreadable) try { device = require('./pc-login').createAuth(createWeb([...jar], {file: probeFile}), {file: files.device}).snapshot().phase === 'authenticated'; } catch {}
-      let plan = null;
-      if (plans && jar.length) { try { plan = await usage.plan(createWeb([...jar], {file: probeFile})); } catch {} }
-      // The VM this login belongs to (audit #47): two accounts on the same VM share
-      // one allowance, and the selection policy (accounts.choose / the pool's
-      // failover exclusions) needs to know. Best effort — a failed read leaves vm
-      // null and the account is treated as an allowance of its own, as before.
-      let vm = null;
-      if (plans && jar.length) { try { vm = (await createWeb([...jar], {file: probeFile}).fetchJson('/api/session'))?.vm_id || null; } catch {} }
-      return {id: a.id, label: a.label, available: !!jar.length && device, hasLogin: !!jar.length, device, ...(unreadableFiles.length ? {unreadable: true, unreadableFiles} : {}), vm,
+      if (!deviceUnreadable) try { device = require('./pc-login').createAuth(createWeb([...jar], {file: probeFile, persist: false}), {file: files.device}).snapshot().phase === 'authenticated'; } catch {}
+      let plan = null, vm = null, loginExpired = false;
+      if (plans && jar.length) {
+        const [planRes, vmRes] = await Promise.all([
+          usage.plan(createWeb([...jar], {file: probeFile, persist: false})).catch(() => null),
+          createWeb([...jar], {file: probeFile, persist: false}).fetchJson('/api/session')
+            .then(r => ({vm: r?.vm_id || null, expired: false}))
+            .catch(e => ({vm: null, expired: e?.status === 401 || e?.status === 403})),
+        ]);
+        plan = planRes;
+        vm = vmRes.vm;
+        loginExpired = vmRes.expired;
+      }
+      // muse.ai's login cookie lasts 30 days from the login and use does not extend it.
+      const sess = jar.find(c => c && c.name === 'hatch_sess' && c.expires > 0);
+      return {id: a.id, label: a.label, available: !!jar.length && device && !loginExpired, hasLogin: !!jar.length, ...(loginExpired ? {loginExpired} : {}), ...(sess ? {loginUntil: sess.expires * 1000} : {}), device, ...(unreadableFiles.length ? {unreadable: true, unreadableFiles} : {}), vm,
         percentUsed: plan?.percentUsed ?? null, quotaStatus: plan?.quotaStatus ?? null, plan};
     } finally { try { store.remove(probeFile); } catch {} }
   }));
@@ -176,8 +182,16 @@ function makePool(opts = {}) {
     if (!warmed.has(id)) return null;
     const b = warmed.get(id);
     warmed.delete(id);
+    if (b.expiry) { clearTimeout(b.expiry); b.expiry = null; }
+    // A bundle kept warm for minutes can have lost its socket: a dead one is no shortcut.
+    const ws = b.client?.ws;
+    const status = b.client?.status;
+    if ((typeof status === 'string' && status !== 'connected') || (ws && ws.readyState !== undefined && ws.readyState !== 1)) { disconnectBundle(b); return null; }
     return b;
   }
+  // How long a bundle prepare() connected stays connected unused (the menu was opened, then
+  // nothing was picked).
+  const PREPARED_TTL_MS = 5 * 60 * 1000;
   function bundleFor(account) {
     return take(account.id) || bundleFn(account);
   }
@@ -218,6 +232,34 @@ function makePool(opts = {}) {
       } catch { settle(false); return null; }
       finally { warming.delete(status.id); }
     },
+    // The person is about to pick an account (the account menu is open): connect this one now,
+    // whatever the failover policy, so the pick does not wait. The gateway connect is also
+    // what wakes a VM muse.ai suspended for being idle (up to a minute, src/session.js
+    // wakeVm), and the device check is asked once so its answer is cached. No device link
+    // is connected. Background work: never throws, false when nothing was kept.
+    async prepare(account) {
+      if (!account || !account.id) return false;
+      if (warmed.has(account.id)) return true;
+      const pending = warming.get(account.id);
+      if (pending) return pending;
+      const myEpoch = epoch;
+      let settle;
+      const gate = new Promise(resolve => { settle = resolve; });
+      warming.set(account.id, gate);
+      try {
+        const b = bundleFn(account);
+        try { await connectFn(b); } catch { settle(false); return false; }
+        try { await b.auth?.vm?.(); } catch {}
+        if (myEpoch !== epoch) { disconnectBundle(b); settle(false); return false; }
+        b.reason = 'manual';
+        b.expiry = setTimeout(() => { if (warmed.get(account.id) === b) { warmed.delete(account.id); disconnectBundle(b); } }, PREPARED_TTL_MS);
+        b.expiry.unref?.();
+        warmed.set(account.id, b);
+        settle(true);
+        return true;
+      } catch { settle(false); return false; }
+      finally { warming.delete(account.id); }
+    },
     take,
     bundleFor,
     warmedId() {
@@ -226,7 +268,7 @@ function makePool(opts = {}) {
     },
     drop() {
       epoch++; // in-flight warm()s of this generation cache nothing when they land (c24 #2)
-      for (const b of warmed.values()) disconnectBundle(b);
+      for (const b of warmed.values()) { if (b.expiry) clearTimeout(b.expiry); disconnectBundle(b); }
       warmed.clear();
       statusCache = null; // wave 15: a dropped pool re-reads statuses, like it re-warms bundles
     },
@@ -280,7 +322,7 @@ async function sameMuse(id, {vmOf} = {}) {
     // "logged out". Same shape as statuses(): a copy of the jar, a scratch probe file,
     // removed afterwards; the account's own web owns persistence.
     const probeFile = probeFileFor(files.web);
-    try { return (await createWeb([...jar], {file: probeFile}).fetchJson('/api/session'))?.vm_id || null; }
+    try { return (await createWeb([...jar], {file: probeFile, persist: false}).fetchJson('/api/session'))?.vm_id || null; }
     finally { try { store.remove(probeFile); } catch {} }
   };
   const me = accounts.get(id);

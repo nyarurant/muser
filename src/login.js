@@ -18,6 +18,10 @@ const EDGE = [
   path.join(process.env.LOCALAPPDATA || 'C:\\Users\\Default\\AppData\\Local', 'Microsoft\\Edge\\Application\\msedge.exe'),
 ];
 const PROFILE = path.join(store.DIR, 'browser');
+// Edge signs a new profile in with the Windows account by itself and then syncs that account's
+// extensions into it (2026-12-13: a fresh login profile had 15 within 45 s). Their welcome pages
+// opened as extra windows at the login window's size. The login profile needs neither.
+const NO_SYNC = ['--disable-sync', '--disable-extensions'];
 const HOSTS = ['https://muse.ai/', 'https://gadgets.muse.ai/'];
 
 // Diagnostics for the "Edge window never opens" failure (依頼 SC): Edge's own log and a
@@ -324,7 +328,7 @@ async function login({log = console.log, timeoutMs = 5 * 60 * 1000, profile = PR
       diag.edgeLogPath = edgeLogPath;
       // Prune to 9 before spawn so the newest 10 including this attempt's log remain.
       try { fs.mkdirSync(path.dirname(edgeLogPath), {recursive: true}); pruneEdgeLogs(path.dirname(edgeLogPath), 9); } catch {}
-      proc = spawn(edge, ['--user-data-dir=' + profile, '--remote-debugging-port=0', '--no-first-run',
+      proc = spawn(edge, ['--user-data-dir=' + profile, '--remote-debugging-port=0', '--no-first-run', ...NO_SYNC,
         '--no-default-browser-check', '--app=https://muse.ai/', '--window-size=520,760',
         '--enable-logging', '--v=1', '--log-file=' + edgeLogPath], {detached: true, stdio: 'ignore'});
       diag.edgePid = proc.pid ?? null;
@@ -374,7 +378,43 @@ async function login({log = console.log, timeoutMs = 5 * 60 * 1000, profile = PR
 // Poll the Edge window until the login is usable. If the user closes the window (or Edge
 // otherwise disconnects) the poll used to keep waiting on an empty context list until the
 // 5-minute timeout; it now aborts at once with a clear message.
-async function pollLogin(browser, {log = () => {}, timeoutMs = 5 * 60 * 1000, intervalMs = 2000, jarFile, signal} = {}) {
+// The address typed into the Meta login page (2026-12-11, asked for: the PC registration that
+// follows asks for the same address, and an account added long ago had none remembered). Only a
+// visible identifier field is read — never a password field — and only a value shaped like an
+// email or a phone number; it is kept like the registration's own remembered contact (encrypted
+// on this PC). Only on Meta / Facebook / Instagram / muse.ai pages.
+const LOGIN_ID_PAGE = /^https:\/\/([a-z0-9-]+\.)*(facebook\.com|meta\.com|instagram\.com|muse\.ai)\//i;
+function readLoginIdentifier() {
+  const fields = [...document.querySelectorAll('input')].filter(i => i.type !== 'password' && i.type !== 'hidden' && /email|user|login|contact|phone|identifier/i.test([i.name, i.autocomplete, i.id, i.type].join(' ')));
+  for (const i of fields) { const v = String(i.value || '').trim(); if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) || /^\+?[0-9][0-9 ()-]{7,}$/.test(v)) return v; }
+  return null;
+}
+async function typedIdentifier(browser) {
+  let found = null;
+  try {
+    for (const ctx of browser.contexts?.() || []) for (const pg of ctx.pages?.() || []) {
+      let url = ''; try { url = pg.url(); } catch {}
+      if (!LOGIN_ID_PAGE.test(url)) continue;
+      const v = await pg.evaluate(readLoginIdentifier).catch(() => null);
+      if (typeof v === 'string' && v) found = v;
+    }
+  } catch {}
+  return found;
+}
+// Kept for this account's PC registration when it has no remembered contact yet (a contact a code
+// already passed for is never replaced). jarFile names the account: accounts/<id>/web.enc.
+function rememberLoginContact(jarFile, contact) {
+  try {
+    const pcLogin = require('./pc-login');
+    const deviceFile = String(jarFile || 'web.enc').replace(/web\.enc$/, 'device.enc');
+    const file = pcLogin.contactFileFor(deviceFile);
+    if (pcLogin.savedContact(store, file)) return false;
+    pcLogin.rememberContact(store, file, contact);
+    return true;
+  } catch { return false; }
+}
+async function pollLogin(browser, {log = () => {}, timeoutMs = 5 * 60 * 1000, intervalMs = 2000, jarFile, signal, onContact = c => rememberLoginContact(jarFile, c)} = {}) {
+  let typed = null;
   const until = Date.now() + timeoutMs;
   let last = '';
   let disconnected = false;
@@ -395,6 +435,7 @@ async function pollLogin(browser, {log = () => {}, timeoutMs = 5 * 60 * 1000, in
   while (Date.now() < until) {
     if (aborted()) throw cancelledError();
     if (gone()) throw goneError();
+    { const v = await typedIdentifier(browser); if (v) typed = v; }
     let cookies = [];
     try {
       const context = browser.contexts()[0];
@@ -416,7 +457,7 @@ async function pollLogin(browser, {log = () => {}, timeoutMs = 5 * 60 * 1000, in
       // everything but a network error 'waiting' and retried silently for 5 minutes.
       } catch (e) { if (!(e.network || e.timeout)) connected = true; stage = (e.network || e.timeout || e.parse || e.status === 429 || e.status >= 500) ? 'error' : 'waiting'; }
       if (stage !== last) { last = stage; if (stage !== 'waiting') log('  … ' + ({session: t('ログインを確認、VM 情報を取得中'), token: t('接続用トークンを取得中'), ready: t('完了'), error: t('確認中')})[stage]); }
-      if (stage === 'ready') { web.saveJar(jar, jarFile); return true; }
+      if (stage === 'ready') { web.saveJar(jar, jarFile); if (typed && onContact) { try { onContact(typed); } catch {} } return true; }
     }
     // Sleep in short slices so a disconnect during the wait is still prompt.
     const sleepUntil = Date.now() + intervalMs;
@@ -438,6 +479,187 @@ async function pollLogin(browser, {log = () => {}, timeoutMs = 5 * 60 * 1000, in
   throw timeoutError;
 }
 
+// Silent re-login (2026-12-04). muse.ai's login cookie (hatch_sess) lasts 30 days from the
+// login and is not extended by use, so every account lapses monthly. The account's Edge
+// profile still holds the Meta login, and muse.ai then offers a one-tap card
+// ("Muse <account> [ログイン] / 別のアカウントを使用"): one press logs in again. Measured on a
+// copy of a lapsed account's profile in headless Edge: the card appeared, one click, and
+// hatch_sess was set within 5 s. So: open the profile headless (no window, nothing takes
+// focus), press that card's button, wait for a usable session, save the jar. Only the
+// one-tap card is pressed — a password form, a consent screen or a changed page returns
+// false and the caller falls back to the login window. A failed attempt is remembered for
+// SILENT_RETRY_MS so a dead Meta login does not start Edge on every connect.
+const SILENT_RETRY_MS = 30 * 60 * 1000;
+const ONE_TAP_CARD = /別のアカウントを使用|another account|different account/i;
+const ONE_TAP_BUTTON = /^\s*(ログイン|Log in|Login|Continue)\s*$/i;
+function silentStampFile(profile) { return profile + '.silent-login.json'; }
+function silentRecentlyFailed(profile, now = Date.now()) {
+  try { const s = JSON.parse(fs.readFileSync(silentStampFile(profile), 'utf8')); return !s.ok && typeof s.at === 'number' && now - s.at < SILENT_RETRY_MS; } catch { return false; }
+}
+function silentStamp(profile, ok, reason) { try { fs.writeFileSync(silentStampFile(profile), JSON.stringify({at: Date.now(), ok, reason})); } catch {} }
+async function silentLogin({profile = PROFILE, jarFile, timeoutMs = 60000, force = false, log = () => {}} = {}) {
+  const fail = reason => { silentStamp(profile, false, reason); appendLoginDiag({ts: new Date().toISOString(), profile, silent: true, outcome: 'silent-failed', failureReason: reason}); return {ok: false, reason}; };
+  if (!force && silentRecentlyFailed(profile)) return {ok: false, reason: 'recently-failed'};
+  const edge = EDGE.find(p => fs.existsSync(p));
+  if (!edge) return fail('edge-missing');
+  if (!fs.existsSync(profile)) return fail('no-profile'); // never logged in through this profile: nothing to reuse
+  let lock;
+  try { lock = acquireLoginLock(profile); } catch { return {ok: false, reason: 'locked'}; }
+  let proc = null, browser = null;
+  try {
+    // A window of this profile is open (a login in progress, a leftover): it is not ours.
+    if (await liveLeftoverPort(profile) || profileEdgeAlive(profile)) return {ok: false, reason: 'profile-in-use'};
+    try { fs.unlinkSync(path.join(profile, 'DevToolsActivePort')); } catch {}
+    proc = spawn(edge, ['--headless=new', '--user-data-dir=' + profile, '--remote-debugging-port=0', '--no-first-run', ...NO_SYNC,
+      '--no-default-browser-check', '--window-size=520,760', 'about:blank'], {stdio: 'ignore', windowsHide: true});
+    const {chromium} = require('playwright-core');
+    try { browser = await chromium.connectOverCDP('http://127.0.0.1:' + await waitForPort(20000, profile, {proc})); }
+    catch { return fail('no-cdp'); }
+    const context = browser.contexts()[0];
+    const page = context.pages()[0] || await context.newPage();
+    log(t('muse.ai のログインを裏で取り直しています…'));
+    try { await page.goto('https://muse.ai/', {waitUntil: 'domcontentloaded', timeout: 30000}); } catch { return fail('no-page'); }
+    // Wait for the one-tap card (or a login that is somehow already live: the poll below then
+    // finishes at once). The card renders a few seconds after the page.
+    const button = page.locator('button, [role=button]').filter({hasText: ONE_TAP_BUTTON});
+    let card = false;
+    for (let waited = 0; waited < 15000 && !card; waited += 500) {
+      const text = await page.innerText('body').catch(() => '');
+      card = ONE_TAP_CARD.test(text) && await button.first().isVisible().catch(() => false);
+      if (!card) await page.waitForTimeout(500);
+    }
+    if (!card) return fail('no-one-tap');
+    const visible = [];
+    for (let i = 0, n = await button.count(); i < n; i++) if (await button.nth(i).isVisible().catch(() => false)) visible.push(button.nth(i));
+    if (visible.length !== 1) return fail('ambiguous-button'); // never guess between buttons
+    try { await visible[0].click({timeout: 5000}); } catch { return fail('click-failed'); }
+    try { await pollLogin(browser, {timeoutMs: Math.max(10000, timeoutMs - 20000), jarFile}); }
+    catch (e) { return fail('poll-' + (e?.reasonKind || 'failed')); }
+    silentStamp(profile, true);
+    appendLoginDiag({ts: new Date().toISOString(), profile, silent: true, outcome: 'silent-connected'});
+    return {ok: true};
+  } catch (e) {
+    return fail('error: ' + String(e?.message || e).slice(0, 120));
+  } finally {
+    if (browser) { await browser.newBrowserCDPSession().then(s => s.send('Browser.close')).catch(() => {}); await browser.close().catch(() => {}); }
+    if (proc && proc.exitCode == null) { try { spawnSync('taskkill', ['/pid', String(proc.pid), '/t', '/f'], {windowsHide: true}); } catch {} }
+    try { fs.unlinkSync(lock); } catch {}
+  }
+}
+
+// The account's own contact points, read from Meta's Accounts Center in its Edge profile, headless
+// (2026-12-11, asked for: the PC registration asks for the address the Muse account uses, and for
+// an account added long ago nobody remembered it; the page lists it). Same rules as silentLogin:
+// no window, never while a window of the profile is open, nothing clicked or typed. Emails first,
+// then phone numbers (as +<digits>). {ok, contacts} or {ok: false, reason}.
+const CONTACT_POINTS_URL = 'https://accountscenter.meta.com/youraccount/contact_points/';
+function contactsFromText(text) {
+  const t = String(text || '');
+  const emails = [...new Set((t.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g) || []))];
+  const phones = [...new Set((t.match(/\+\d[\d \-()]{7,}\d/g) || []).map(p => '+' + p.replace(/\D/g, '')))];
+  return [...emails, ...phones];
+}
+async function metaContact({profile = PROFILE, timeoutMs = 45000} = {}) {
+  const edge = EDGE.find(p => fs.existsSync(p));
+  if (!edge) return {ok: false, reason: 'edge-missing'};
+  if (!fs.existsSync(profile)) return {ok: false, reason: 'no-profile'};
+  let lock;
+  try { lock = acquireLoginLock(profile); } catch { return {ok: false, reason: 'locked'}; }
+  let proc = null, browser = null;
+  try {
+    if (await liveLeftoverPort(profile) || profileEdgeAlive(profile)) return {ok: false, reason: 'profile-in-use'};
+    try { fs.unlinkSync(path.join(profile, 'DevToolsActivePort')); } catch {}
+    proc = spawn(edge, ['--headless=new', '--user-data-dir=' + profile, '--remote-debugging-port=0', '--no-first-run', ...NO_SYNC,
+      '--no-default-browser-check', '--window-size=900,900', 'about:blank'], {stdio: 'ignore', windowsHide: true});
+    const {chromium} = require('playwright-core');
+    try { browser = await chromium.connectOverCDP('http://127.0.0.1:' + await waitForPort(20000, profile, {proc})); }
+    catch { return {ok: false, reason: 'no-cdp'}; }
+    const context = browser.contexts()[0];
+    const page = context.pages()[0] || await context.newPage();
+    try { await page.goto(CONTACT_POINTS_URL, {waitUntil: 'domcontentloaded', timeout: 30000}); } catch { return {ok: false, reason: 'no-page'}; }
+    for (let waited = 0; waited < timeoutMs; waited += 1000) {
+      const url = page.url();
+      // Sent to a login page: this profile has no Meta login to read with.
+      if (!/accountscenter\.meta\.com/i.test(url)) return {ok: false, reason: 'not-signed-in'};
+      const found = contactsFromText(await page.innerText('body').catch(() => ''));
+      if (found.length) return {ok: true, contacts: found};
+      await page.waitForTimeout(1000);
+    }
+    return {ok: false, reason: 'not-found'};
+  } catch (e) {
+    return {ok: false, reason: 'error: ' + String(e?.message || e).slice(0, 120)};
+  } finally {
+    if (browser) { await browser.newBrowserCDPSession().then(s => s.send('Browser.close')).catch(() => {}); await browser.close().catch(() => {}); }
+    if (proc && proc.exitCode == null) { try { spawnSync('taskkill', ['/pid', String(proc.pid), '/t', '/f'], {windowsHide: true}); } catch {} }
+    try { fs.unlinkSync(lock); } catch {}
+  }
+}
+
+// After the PC registration: is the muse.ai web login still alive? 2026-12-11, account 2: the web
+// login of 18:35 answered 401 right after the registration's code login of 18:36 (cause not
+// confirmed), and every switch to the account then failed with "Please sign in to Muse". When
+// it was dropped, take it again headless (silentLogin); a failure is only reported, never thrown.
+// Run the account's external re-login driver (accounts.setReloginCommand): a command the
+// user registered for this account, expected to leave a fresh web login behind (it may
+// drive `account relogin --direct` itself). No window, output captured not shown (a driver
+// may handle codes), 5-minute cap, failures remembered like silentLogin's so a broken
+// driver is not spawned on every connect. MUSER_RELOGIN_COMMAND_RUNNING stops nesting.
+async function runReloginCommand({command, accountId, accountLabel, jarFile, profile, timeoutMs = 5 * 60 * 1000, spawnImpl = spawn} = {}) {
+  if (!command || process.env.MUSER_RELOGIN_COMMAND_RUNNING) return {ok: false, reason: 'no-command'};
+  const stampBase = profile || jarFile || accountId || 'account';
+  const stampFile = stampBase + '.relogin-command.json';
+  try { const s = JSON.parse(fs.readFileSync(stampFile, 'utf8')); if (!s.ok && Date.now() - s.at < SILENT_RETRY_MS) return {ok: false, reason: 'recently-failed'}; } catch {}
+  const stamp = (ok, reason) => { try { fs.writeFileSync(stampFile, JSON.stringify({at: Date.now(), ok, reason})); } catch {} };
+  const code = await new Promise(resolve => {
+    let done = false;
+    const finish = c => { if (!done) { done = true; resolve(c); } };
+    let proc;
+    try {
+      proc = spawnImpl(command, {shell: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+        env: {...process.env, MUSER_RELOGIN_COMMAND_RUNNING: '1', MUSER_ACCOUNT: accountId || '', MUSER_ACCOUNT_LABEL: accountLabel || ''}});
+    } catch { finish(-1); return; }
+    proc.stdout?.on('data', () => {}); proc.stderr?.on('data', () => {});
+    const timer = setTimeout(() => { try { spawnSync('taskkill', ['/pid', String(proc.pid), '/t', '/f'], {windowsHide: true}); } catch {} finish(-2); }, timeoutMs);
+    proc.on('error', () => { clearTimeout(timer); finish(-1); });
+    proc.on('close', c => { clearTimeout(timer); finish(c ?? -1); });
+  });
+  if (code !== 0) { stamp(false, 'exit-' + code); appendLoginDiag({ts: new Date().toISOString(), profile, silent: true, outcome: 'relogin-command-failed', failureReason: 'exit-' + code}); return {ok: false, reason: 'exit-' + code}; }
+  // Exit 0 is the driver's claim; the session answering is the proof.
+  try {
+    await web.createWeb(web.loadJar(jarFile), {file: jarFile, persist: false}).fetchJson('/api/session');
+  } catch { stamp(false, 'session-still-dead'); return {ok: false, reason: 'session-still-dead'}; }
+  stamp(true);
+  appendLoginDiag({ts: new Date().toISOString(), profile, silent: true, outcome: 'relogin-command-connected'});
+  return {ok: true};
+}
+
+async function keepWebLogin(files, {silent = silentLogin, ui, direct, reloginCommand, accountId, accountLabel} = {}) { 
+  try {
+    await web.createWeb(web.loadJar(files.web), {file: files.web, persist: false}).fetchJson('/api/session');
+    return {ok: true};
+  } catch (e) {
+    if (!(e?.status === 401 || e?.status === 403)) return {ok: false, reason: 'check-failed'};
+    const r = await silent({profile: files.browser, jarFile: files.web, force: true}).catch(() => null);
+    if (r?.ok) return {ok: true, relogged: true};
+    if (reloginCommand) {
+      const c = await runReloginCommand({command: reloginCommand, accountId, accountLabel, jarFile: files.web, profile: files.browser}).catch(() => null);
+      if (c?.ok) return {ok: true, relogged: true, command: true};
+    } 
+    // A windowless (direct) account has no Edge profile for the one-tap card,
+    // so the silent path can never take its login again. With a ui to ask for
+    // the emailed code, fall back to the direct login instead.
+    if (ui?.ask) {
+      try {
+        const directLogin = direct || (opts => require('./direct-login').directLogin(opts));
+        const contact = require('./pc-login').savedContact(store, files.contact) || undefined;
+        await directLogin({ui, jarFile: files.web, contact});
+        return {ok: true, relogged: true, direct: true};
+      } catch (e2) { return {ok: false, reason: r?.reason || 'relogin-failed', directError: e2?.message}; }
+    }
+    return {ok: false, reason: r?.reason || 'relogin-failed'};
+  }
+} 
+
 // Logout must clear the Edge profile too (first audit #35): it holds the muse.ai
 // cookies, so leaving it made the next login silently resurrect the old account even
 // though the user was told their login info was deleted. accounts.filesFor() passes
@@ -451,4 +673,4 @@ function logout(files) {
   try { return fs.existsSync(dir) ? dir : undefined; } catch { return undefined; }
 }
 
-module.exports = {login, logout, PROFILE, pollLogin, acquireLoginLock, liveLeftoverPort, EDGE, waitForPort, edgeLogPathFor, pruneEdgeLogs, pruneLoginLogs, trimLoginDiag, appendLoginDiag, profileEdgeAlive, loginLogsDir, LOGS_DIR, EDGE_LOG_MAX_BYTES, DIAG_LOG_MAX_LINES, DIAG_LOG_MAX_BYTES};
+module.exports = {keepWebLogin, runReloginCommand,  metaContact, contactsFromText, CONTACT_POINTS_URL, readLoginIdentifier, typedIdentifier, rememberLoginContact, login, silentLogin, silentRecentlyFailed, SILENT_RETRY_MS, logout, PROFILE, pollLogin, acquireLoginLock, liveLeftoverPort, EDGE, waitForPort, edgeLogPathFor, pruneEdgeLogs, pruneLoginLogs, trimLoginDiag, appendLoginDiag, profileEdgeAlive, loginLogsDir, LOGS_DIR, EDGE_LOG_MAX_BYTES, DIAG_LOG_MAX_LINES, DIAG_LOG_MAX_BYTES};

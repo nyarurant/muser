@@ -31,15 +31,18 @@ export class History {
     if (!this.follow && this.anchor) {
       const out = [], refs = [];
       let {idx, off} = this.anchor;
-      if (idx >= entries.length) { this.follow = true; return this.view(entries, W, H); }
-      while (out.length < H && idx < entries.length) {
+      while (idx < entries.length) {
         const ls = this.lines(entries[idx], W);
-        for (let k = off; k < ls.length && out.length < H; k++) { out.push(ls[k]); refs.push({idx, off: k}); }
+        for (let k = off; k < ls.length; k++) {
+          // Stay scrolled only if another rendered line actually exists.
+          // A full page can end exactly at the bottom, even before empty entries.
+          if (out.length === H) return {lines: out, refs, unseen: this.unseen};
+          out.push(ls[k]); refs.push({idx, off: k});
+        }
         idx++; off = 0;
       }
-      // Scrolled back down to the end: follow again.
-      if (out.length < H) { this.follow = true; this.unseen = 0; return this.view(entries, W, H); }
-      return {lines: out, refs, unseen: this.unseen};
+      this.toBottom();
+      return this.view(entries, W, H);
     }
     // Following: walk back from the newest entry until the window is full.
     const chunks = []; let n = 0, idx = entries.length - 1;

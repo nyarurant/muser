@@ -84,8 +84,11 @@ export function drawQuestion(s, ctx) {
   if (!cur) return assemble(head);
   const opts = cur.options || [], checked = q.checked?.[q.tab] || [];
   const sel = q.index < opts.length ? opts[q.index] : null, preview = sel?.preview ? String(sel.preview) : null;
-  const vertical = !!preview && W < 60;
-  const leftW = preview && !vertical ? Math.max(20, Math.floor(innerW * 0.45)) : innerW;
+  // One layout whatever is selected (2026-12-12, asked for: the screen must not move): the
+  // columns and the preview pane's place follow whether ANY option has a preview.
+  const anyPreview = opts.some(o => o.preview);
+  const vertical = anyPreview && W < 60;
+  const leftW = anyPreview && !vertical ? Math.max(20, Math.floor(innerW * 0.45)) : innerW;
   // The selectable rows as items (one per option, then the type row, then
   // the separator + chat row), so the small-terminal window below can move
   // in whole choices and always keep the selected one whole.
@@ -99,8 +102,8 @@ export function drawQuestion(s, ctx) {
     const lines = [trunc((on ? c.accent('❯ ') : '  ') + box + (on ? c.bold(label) : label), leftW)];
     if (o.description) {
       const ind = ' '.repeat(2 + box.length + String(i + 1).length + 2);
-      if (on) lines.push(...wrapInk(c.faint(ind + o.description), leftW));
-      else lines.push(trunc(c.faint(ind + o.description), leftW));
+      // One line for every option, the selected one too; its whole text goes under the list.
+      lines.push(trunc(c.faint(ind + o.description), leftW));
     }
     items.push(lines);
   });
@@ -113,8 +116,24 @@ export function drawQuestion(s, ctx) {
   // the cursor keeps its accent, and a selected label is bold AND faint.
   items.push([trunc(c.faint('  ' + '─'.repeat(12)), leftW), trunc(chatOn ? c.accent('❯ ') + c.bold(c.faint(chatLabel)) : c.faint('  ' + chatLabel), leftW)]);
   const selItem = Math.min(Math.max(0, q.index || 0), items.length - 1);
-  const paneW = preview ? (vertical ? Math.max(1, innerW - 4) : Math.max(1, W - leftW - 8)) : 0;
-  const displayRows = preview ? preview.split('\n').flatMap(l => wrapDisplayRows(l, paneW)) : [];
+  const paneW = anyPreview ? (vertical ? Math.max(1, innerW - 4) : Math.max(1, W - leftW - 8)) : 0;
+  const rowsOf = text => String(text).split('\n').flatMap(l => wrapDisplayRows(l, paneW));
+  const displayRows = preview ? rowsOf(preview) : [];
+  // The tallest preview and whether any is cut: the pane and the cut note keep that room.
+  const maxPreviewRows = anyPreview ? Math.max(0, ...opts.filter(o => o.preview).map(o => rowsOf(o.preview).length)) : 0;
+  // The selected option's whole description, under the list, as tall as the longest one
+  // (at most 3 lines) — only when some description does not fit its one line.
+  const indOf = i => 2 + (cur.multi ? 4 : 0) + String(i + 1).length + 2;
+  const needsDetail = opts.some((o, i) => o.description && indOf(i) + width(String(o.description)) > leftW);
+  const detailOf = text => text ? wrapInk(c.faint(text), inner) : [];
+  const detailH = needsDetail ? Math.min(3, Math.max(0, ...opts.map(o => detailOf(o.description).length))) : 0;
+  const detailLines = (() => {
+    if (!detailH) return [];
+    const lines = detailOf(sel?.description), shown = lines.slice(0, detailH);
+    if (lines.length > detailH) shown[detailH - 1] = trunc(lines[detailH - 1], inner - 1) + c.faint('…');
+    while (shown.length < detailH) shown.push(' ');
+    return [' ', ...shown];
+  })();
   const note = q.mode === 'notes' ? t('メモ: {text}', {text: (q.typeText || '') + '▌'}) : q.notes ? t('メモ: {text}', {text: q.notes}) : t('メモ: n で追加');
   const questionLines = wrapInk(c.bold(cur.question + (cur.multi ? t('（複数選択）') : '')), inner);
   // win: null for every item, or the item list to show (indicators included
@@ -123,9 +142,16 @@ export function drawQuestion(s, ctx) {
     const kids = [...head, ...questionLines];
     const itemLines = win ?? items.flat();
     let previewHidden = 0;
-    if (preview) {
+    const paneRows = Math.min(maxPreviewRows, cap);
+    if (anyPreview && !preview && paneRows > 0) {
+      // This option has no preview: the pane's room stays, empty.
+      const room = paneRows + 2;
+      if (vertical) kids.push(...itemLines, ...Array(room).fill(''));
+      else { const n = Math.max(itemLines.length, room); for (let k = 0; k < n; k++) kids.push(trimLine(itemLines[k] ?? '')); }
+    } else if (preview) {
       const shown = displayRows.slice(0, cap);
-      previewHidden = displayRows.length - shown.length;
+      while (shown.length < paneRows) shown.push('');
+      previewHidden = displayRows.length - Math.min(displayRows.length, cap);
       // The bordered pane shrink-wraps its longest shown row in Ink (a
       // flexShrink box inside the flexShrink right half): its outer width is
       // that row + border + padding, not the whole right half.
@@ -141,7 +167,9 @@ export function drawQuestion(s, ctx) {
     } else {
       kids.push(...itemLines);
     }
+    kids.push(...detailLines);
     if (previewHidden > 0) kids.push(trunc(c.yellow('  ' + t('✂ {n} 行を省略', {n: previewHidden})), inner));
+    else if (maxPreviewRows > cap) kids.push('');
     kids.push(...wrapInk(c.blue(c.italic(note)), inner));
     return kids;
   };

@@ -168,16 +168,20 @@ function scrubLongTokens(text, replacement) {
 // then "rewritten" when it completed. The default now covers the legal maximum.
 export function partialEmbedTail(text, max = 340) {
   const s = String(text ?? '');
-  const m = PARTIAL_TAIL.exec(s);
-  if (m && !m[0].includes(']]') && m[0].length <= max) return m[0];
-  // A token whose payload already crossed a newline (first audit #27): the
-  // single-line pattern above cannot see it, so the fragment's earlier lines
-  // leaked raw and the completed token then tripped the revision check. Hold
+  if (!s) return '';
+  // A match can be at most `max` chars long, so only the trailing window needs
+  // to be scanned (avoids O(N) regex/lastIndexOf scans over large replies).
+  const win = s.length > max + 16 ? s.slice(-(max + 16)) : s;
+  const i = win.lastIndexOf('[[');
+  if (i < 0) return '';
+  const frag = win.slice(i);
+  if (frag.length > max || frag.includes(']]')) return '';
+  if (!frag.includes('\n')) {
+    const m = PARTIAL_TAIL.exec(frag);
+    return m && m[0].length <= max ? m[0] : '';
+  }
+  // A token whose payload already crossed a newline (first audit #27): hold
   // back the whole fragment from its `[[` when it carries a token head and no
   // closing ]] yet.
-  const i = s.lastIndexOf('[[');
-  if (i < 0) return '';
-  const frag = s.slice(i);
-  if (frag.includes(']]') || frag.length > max || !frag.includes('\n')) return '';
   return /^\[\[[A-Za-z][\w-]*:/.test(frag) ? frag : '';
 }

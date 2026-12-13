@@ -31,19 +31,28 @@ test('an idle older server is stopped so the current build can start; a busy one
   const make = ({live, stopStatus = 200, dieAfter = 1}) => {
     let probes = 0; const calls = [];
     return {calls, args: {info: {port: 1}, live, ownVersion: '0.3.9', sleep: async () => {}, pollMs: 1, timeoutMs: 5,
-      request: async (info, verb, route) => { calls.push(verb + ' ' + route); return {status: stopStatus}; },
+      request: async (info, verb, route, body) => { calls.push([verb, route, body]); return {status: stopStatus}; },
       probe: async () => (++probes > dieAfter ? null : {pid: 1})}};
   };
-  let m = make({live: {version: '0.3.8', sessions: [{busy: false}]}});
+  const live = {version: '0.3.8', pid: 10, startedAt: 123, canStopForUpdate: true, sessions: [{busy: false, approval: false}]};
+  let m = make({live});
   assert.deepEqual(await stopOlderServer(m.args), {restarted: true});
-  assert.deepEqual(m.calls, ['POST /api/server/stop']);
-  m = make({live: {version: '0.3.8', sessions: [{busy: true}]}});
-  assert.equal((await stopOlderServer(m.args)).reason, 'busy'); assert.equal(m.calls.length, 0);
-  m = make({live: {version: '0.3.8', sessions: [{approval: true}]}});
+  assert.deepEqual(m.calls, [['POST', '/api/server/stop-if-idle', {pid: 10, startedAt: 123}]]);
+  for (const patch of [
+    {canStopForUpdate: undefined}, {canStopForUpdate: false}, {canStopForUpdate: 'true'},
+    {sessions: undefined}, {sessions: [{}]}, {sessions: [{busy: true, approval: false}]},
+    {sessions: [{busy: false, approval: true}]}, {pid: null}, {startedAt: undefined},
+  ]) {
+    m = make({live: {...live, ...patch}});
+    assert.equal((await stopOlderServer(m.args)).restarted, false);
+    assert.equal(m.calls.length, 0);
+  }
+  m = make({live, stopStatus: 409});
   assert.equal((await stopOlderServer(m.args)).reason, 'busy');
+  assert.equal(m.calls.length, 1, 'do not fall back to an unconditional stop');
   for (const version of ['0.3.9', '0.4.0', undefined]) { m = make({live: {version, sessions: []}}); assert.equal((await stopOlderServer(m.args)).reason, 'not-older'); assert.equal(m.calls.length, 0); }
-  m = make({live: {version: '0.3.8', sessions: []}, stopStatus: 500});
+  m = make({live, stopStatus: 500});
   assert.equal((await stopOlderServer(m.args)).reason, 'stop-failed');
-  m = make({live: {version: '0.3.8', sessions: []}, dieAfter: 1e9});
+  m = make({live, dieAfter: 1e9});
   assert.equal((await stopOlderServer(m.args)).reason, 'still-running');
 });

@@ -60,6 +60,30 @@ test('an older copy of muser-exec is replaced by the link; one agent only with i
   assert.doesNotMatch(fs.readFileSync(path.join(old, 'SKILL.md'), 'utf8'), /old body/);
 });
 
+test('agent-skill CLI: an empty target is not permission to remove both agents’ copies', () => {
+  const {home} = sandbox();
+  const env = {...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, APPDATA: home,
+    CODEX_HOME: path.join(home, '.codex'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'), MUSER_NO_UPDATE_CHECK: '1'};
+  const {spawnSync} = require('node:child_process');
+  const cli = path.resolve(__dirname, '../bin/muser.js');
+  const run = (...args) => spawnSync(process.execPath, [cli, 'agent-skill', ...args],
+    {cwd: home, env, windowsHide: true, encoding: 'utf8', timeout: 15000});
+  const copies = [env.CLAUDE_CONFIG_DIR, env.CODEX_HOME].map(folder => path.join(folder, 'skills', 'muser-exec'));
+  for (const dir of copies) {
+    fs.mkdirSync(dir, {recursive: true});
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: muser-exec\n---\ntest copy');
+  }
+  const status = run('status');
+  assert.equal(status.status, 0);
+  for (const target of s.targets({home, env})) assert.ok(status.stdout.includes(target.dir));
+  assert.equal(run('remove', '').status, 1);
+  assert.deepEqual(copies.map(dir => fs.existsSync(dir)), [true, true]);
+  assert.equal(run('remove', 'codex').status, 0);
+  assert.deepEqual(copies.map(dir => fs.existsSync(dir)), [true, false]);
+  assert.equal(run('remove').status, 0);
+  assert.deepEqual(copies.map(dir => fs.existsSync(dir)), [false, false]);
+});
+
 test('no agent folder, no install there', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'muser-agent-skill-none-')); madeDirs.push(home);
   const rows = s.install({env: {}, home});

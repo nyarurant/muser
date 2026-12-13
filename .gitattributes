@@ -1,0 +1,8 @@
+# Line endings: LF in the repository whatever editor or tool wrote the file. Tools on Windows kept
+# turning whole files CRLF (src/i18n/en.js 2026-11-04, bin/muser.js 2026-12-12, DevNote/README.md
+# 2026-12-13), so a diff showed every line changed. Windows batch files keep CRLF on disk.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ttf binary
+*.jar binary

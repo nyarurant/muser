@@ -28,32 +28,44 @@ function pubText(staticPub) { return rawOf(staticPub).toString('base64url'); }
 
 function createRemoteStore(storeFile) {
   const target = () => storeFile || file();
-  function readAll() {
+  let cachedFile = null, cachedStamp = null, cachedDevices = null;
+  function fileStamp(f) {
+    try { const st = fs.statSync(f, {bigint: true}); return st.ino + ':' + st.size + ':' + st.mtimeNs + ':' + st.ctimeNs; }
+    catch (e) { return e?.code === 'ENOENT' ? 'ENOENT' : null; }
+  }
+  function readAll({bypassCache = false} = {}) {
+    const f = target();
+    if (!bypassCache) {
+      const st = fileStamp(f);
+      if (st === 'ENOENT') { cachedFile = f; cachedStamp = 'ENOENT'; cachedDevices = []; return []; }
+      if (st && cachedFile === f && cachedStamp === st && cachedDevices) return cachedDevices;
+    }
     // A MISSING file is an empty list; a CORRUPT one is not (audit #106):
     // silently reading damage as "no pairings" would let the next add/touch
     // overwrite the file and wipe every paired device for good. Refuse, and
     // leave the file exactly as it is for the user to inspect or restore.
     let text;
-    try { text = fs.readFileSync(target(), 'utf8'); }
-    catch (e) { if (e && e.code === 'ENOENT') return []; throw e; }
+    try { text = fs.readFileSync(f, 'utf8'); }
+    catch (e) { if (e && e.code === 'ENOENT') { cachedFile = f; cachedStamp = 'ENOENT'; cachedDevices = []; return []; } throw e; }
     let v;
-    try { v = JSON.parse(text); } catch { throw new Error(`remote-store: ${target()} is corrupt (not valid JSON); refusing to treat it as an empty device list`); }
-    if (!v || !Array.isArray(v.devices)) throw new Error(`remote-store: ${target()} is corrupt (no devices list); refusing to treat it as an empty device list`);
+    try { v = JSON.parse(text); } catch { cachedStamp = null; throw new Error(`remote-store: ${f} is corrupt (not valid JSON); refusing to treat it as an empty device list`); }
+    if (!v || !Array.isArray(v.devices)) { cachedStamp = null; throw new Error(`remote-store: ${f} is corrupt (no devices list); refusing to treat it as an empty device list`); }
     // c27 #10: a malformed ENTRY (numeric id, missing staticPub) used to be
     // filtered out silently here, and the next update() wrote the filtered
     // list back, making the loss permanent. Refuse it like #106 above.
-    for (let i = 0; i < v.devices.length; i++) { const d = v.devices[i]; if (!d || typeof d.id !== 'string' || typeof d.staticPub !== 'string') throw new Error('remote-store: ' + target() + ' is corrupt (device entry ' + i + ' has no string id/staticPub); refusing to drop it silently'); }
+    for (let i = 0; i < v.devices.length; i++) { const d = v.devices[i]; if (!d || typeof d.id !== 'string' || typeof d.staticPub !== 'string') { cachedStamp = null; throw new Error('remote-store: ' + f + ' is corrupt (device entry ' + i + ' has no string id/staticPub); refusing to drop it silently'); } }
+    cachedFile = f; cachedStamp = fileStamp(f); cachedDevices = v.devices;
     return v.devices;
   }
   function writeAll(devices) {
     const f = target();
     fs.mkdirSync(path.dirname(f), {recursive: true});
     const temp = f + '.tmp-' + process.pid + '-' + Date.now();
-    try { fs.writeFileSync(temp, JSON.stringify({devices}, null, 2)); config.renameRetry(temp, f); }
+    try { fs.writeFileSync(temp, JSON.stringify({devices}, null, 2)); config.renameRetry(temp, f); cachedStamp = null; }
     catch (e) { try { fs.unlinkSync(temp); } catch {} throw e; }
   }
   // c27 #10 (write side): a no-op fn (remove of a missing/ambiguous name, touch of an unknown id) used to rewrite the whole file anyway — a write failure then surfaced as an error for an operation that changed nothing. Skip the write when the list is unchanged.
-  function update(fn) { return config.withLock(target(), () => { const devices = readAll(); const before = JSON.stringify(devices); const out = fn(devices); if (JSON.stringify(devices) !== before) writeAll(devices); return out; }); }
+  function update(fn) { return config.withLock(target(), () => { const devices = readAll({bypassCache: true}).map(d => ({...d})); const before = JSON.stringify(devices); const out = fn(devices); if (JSON.stringify(devices) !== before) writeAll(devices); return out; }); }
 
   function list() { return readAll().map(d => ({...d})); }
   function findByStatic(staticPub) {

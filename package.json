@@ -1,6 +1,6 @@
 {
   "name": "muser-cli",
-  "version": "0.3.9",
+  "version": "0.4.0",
   "description": "Unofficial terminal coding agent for Muse (muse.ai): Muse works on your Windows PC through the CLI",
   "license": "MIT",
   "author": "nyarurant",
@@ -29,7 +29,8 @@
   "files": [
     "bin",
     "src",
-    "skills"
+    "skills",
+    "tools/browser-proxy/sdk"
   ],
   "keywords": [
     "muse",

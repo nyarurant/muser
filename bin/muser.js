@@ -130,6 +130,17 @@ const {t} = i18n;
 // toLocaleString call follows the OS and drifted from the language on screen
 // (wave 7; the same shape as usage.js formatPlan's locale pick).
 const dateLocale = () => i18n.lang() === 'en' ? 'en-US' : 'ja-JP';
+// Pad only the visible rows. A US timestamp can exceed the old 22-character
+// slot, and the Japanese no-date marker takes eight terminal cells, not four.
+function datedListRows(rows) {
+  const {width, pad} = require('../src/tui/term');
+  const dates = rows.map(({updated}) => {
+    const d = updated === undefined || updated === null || updated === '' ? null : new Date(updated);
+    return d && Number.isFinite(d.getTime()) ? d.toLocaleString(dateLocale()) : t('日付なし');
+  });
+  const cells = Math.max(20, ...dates.map(width));
+  return rows.map((row, i) => [row, pad(dates[i], cells) + '  ']);
+}
 // --json exec errors before exec() starts (audit-cli wave 9): a parse error
 // (an unknown flag, a missing --cd folder), a bad --mode, a flag used with the
 // wrong command or a surplus word all died in parse()/main() with only a plain
@@ -151,7 +162,9 @@ function isExecJsonRun(argv) {
       const eqAt = a.indexOf('=');
       const name = a.slice(2, eqAt >= 0 ? eqAt : undefined);
       if (name === 'json') json = true;
-      if (eqAt < 0 && VALUED.has(name)) i++;
+      // Like parse()'s takeValue, never consume a long flag or the literal
+      // boundary as a missing argument, even on the error-reporting path.
+      if (eqAt < 0 && VALUED.has(name) && argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) i++;
       else if (eqAt < 0 && (name === 'status' || name === 'window') && argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++;
       continue;
     }
@@ -191,6 +204,8 @@ const HELP_LINES = [
   '  muser serve --demo        GUI 用のサーバーを Muse につながずに起動（デモの台本を流す。見た目の確認用）',
   '  muser server              常駐 Muser Server として起動（serve と同じ。すでに動いていれば、そのサーバーで会話を開く）',
   '  muser server status       動いている Muser Server と、開いている会話を表示',
+  '  muser server restart      待機中だけ再起動（--json で結果を出力。旧版は確認が必要）',
+  '  muser model [key <ID>]   /model で選べるモデルの一覧（自前のモデルは providers.json）。key <ID> で API キーを保存、forget <ID> で消す',
   '  muser status [pid|会話id]  開いている窓・サーバーの会話・実行中の exec を一覧（id で1つを詳しく、--json で機械向け）',
   '  muser peers               動いている仲間の muser 一覧（名前・作業フォルダー・担当ファイル。--json で機械向け。MUSER_TELL=0 で tell ごと止められます）',
   '  muser tell <相手> "…"     ほかの muser に指示を送る（相手は名前・会話 id。--file <パス> でそのファイルの担当へ。MUSER_TELL=0 で止められます）',
@@ -215,14 +230,19 @@ const HELP_LINES = [
   '  muser --direct            Muser Server につながず、単独で対話する（会話は GUI と共有されません）',
   '  muser login               muse.ai にログインし直す（Edge の窓が開きます。アカウント切替・ログイン切れのときに。端末登録が要れば続けて行います）',
   '  muser pc-login            この PC を端末として登録し直す（doctor で「PC の端末」が未登録のとき）',
-  '  muser agent-skill [install|remove] [claude|codex]  Claude Code・Codex に muser-exec スキル（作業を Muse に任せる方法）を登録する／外す（なしで状況）',
+  '  muser agent-skill          Claude Code・Codex の muser-exec スキル（作業を Muse に任せる方法）の登録状況を表示',
+  '  muser agent-skill status|install|remove [claude|codex]  状況を確認／登録／解除（例: muser agent-skill status codex）',
   '  muser account             アカウント一覧（複数アカウントと、それぞれの週の使用量）',
-  '  muser account add <名前>  アカウントを追加（ログインと端末登録まで続けて行います）',
-  '  muser account use <名前>  既定のアカウントを切り替える',
+  '  muser account add <名前>  アカウントを追加（ログインと端末登録まで続けて行います。--direct [メール] は窓なしのコード入力だけの追加で、通常は推奨しません）',
+  '  muser account relogin <名前> --direct [メール]  窓なしでログインし直す（コードは標準入力から。メールボックスを持つ外部ツール向けで、通常は muser login を推奨）',  
+  '  muser account redeem <名前> <コード>  そのアカウントで招待コードを入力（窓なし）',
+  '  muser account relogin-command <名前> <コマンド...>  セッション切れ時に自動で呼ぶ外部コマンドを設定（--clear で解除）', 
+  '  muser account use <名前>  既定のアカウントを切り替える', 
   '  muser account remove <名前>  アカウントを削除（そのログイン情報も消します）',
   '  muser account auto [on|off]  アカウントの自動選択を表示／切り替える',
   '  --account <名前>          使うアカウントを指定して開始（指定なしでは使用量が少ない方を自動で選びます）',
   '  muser doctor              接続を確認',
+  '  muser proxy run -- python script.py  この実行だけMuseのHTTPプロキシを使う（CORS制約あり）',
   '  muser usage               Muse の利用状況（週の使用量）と muser の記録',
   '  muser export              不具合の調べに使うレポートを開発者に送る（中身を見せて、確認してから送る）',
   '    --session <ID>          対象の会話（指定なしでは直前の会話）',
@@ -296,7 +316,7 @@ function parse(argv) {
     if (a === '--') { literal = true; if (!o._.length) o.literal = true; if (o._[0] === 'race' && o.dashDashIndex === undefined) o.dashDashIndex = o._.length; continue; }
     // --flag=value is the same as --flag value (--mode=bypass was an unknown option).
     let eqValue;
-    const eq = /^--(mode|cd|max-agents|max-agents-total|session|status-file|port|account|relay|status|focus|why|event|window|hours|before|out|file|agents|concurrent|fix|path|kind|id)=/.exec(a);
+    const eq = /^--(mode|cd|max-agents|max-agents-total|session|status-file|port|account|relay|status|focus|why|event|window|hours|before|out|file|agents|concurrent|fix|path|kind|id|expect-pid|expect-started-at)=/.exec(a);
     if (eq) { eqValue = a.slice(a.indexOf('=') + 1); a = '--' + eq[1]; }
     const takeValue = flag => {
       if (eqValue !== undefined) {
@@ -340,6 +360,9 @@ function parse(argv) {
     else if (a === '--max-tokens' || a.startsWith('--max-tokens=')) { const v = a.startsWith('--max-tokens=') ? a.slice(13) : argv[i + 1]; if (v === undefined || !/^\d+$/.test(v) || !Number.isFinite(Number(v))) throw new Error(t('{flag} には 0 以上の整数を指定してください（0 で無制限）。', {flag: '--max-tokens'})); if (a === '--max-tokens') i++; o.maxTokens = Number(v); }
     else if (a === '--yes') o.yes = true;
     else if (a === '--json') o.json = true;
+    else if (a === '--confirm-legacy-idle') o.confirmLegacyIdle = true;
+    else if (a === '--expect-pid') o.expectPid = takeValue(a);
+    else if (a === '--expect-started-at') o.expectStartedAt = takeValue(a);
     else if (a === '--clear') o.clear = true;
     else if (a === '--all') o.all = true; // `muser lore forget --all` (src/lore.js reads the word back in loreCommand)
     else if (a === '--with-conversation') o.withConversation = true;
@@ -355,8 +378,15 @@ function parse(argv) {
     else if (a === '--relay') o.relay = takeValue(a);
     else if (a === '--demo') o.demo = true;
     else if (a === '--session') o.resume = takeValue(a);
-    // --status [file]: read a run back instead of starting one (the file is optional).
-    else if (a === '--status') { if (eqValue !== undefined) { o.status = eqValue || true; statusPending = !eqValue; } else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) { o.status = argv[++i]; statusPending = false; } else { o.status = true; statusPending = true; } }
+    // An empty optional path (e.g. an unset script variable) means latest,
+    // just like --status=. Never let a status read fall through to exec.
+    // Keep dash-prefixed paths, but leave -h / -V to the flag parser.
+    else if (a === '--status') {
+      const next = argv[i + 1];
+      const take = eqValue === undefined && next !== undefined && !next.startsWith('--') && next !== '-h' && next !== '-V';
+      o.status = (take ? argv[++i] : eqValue) || true;
+      statusPending = o.status === true;
+    }
     // --window [pid]: the window is optional-valued like --status (a pid names it, no pid lists them).
     else if (a === '--window') o.window = eqValue !== undefined ? (eqValue || true) : argv[i + 1] !== undefined && !argv[i + 1].startsWith('-') ? argv[++i] : true;
     else if (a === '--status-file') o.statusFile = takeValue(a);
@@ -390,8 +420,10 @@ function parse(argv) {
       // that is actually there. A bare word stays a word, so
       // `exec --status --json extra` is still the extra-argument error it
       // always was, while `exec --status --json <path>` reads that run.
-      if (statusPending && o.status === true && o._[0] === 'exec' && (/[\\/]/.test(a) || /\.json$/i.test(a) || (() => { try { return require('node:fs').statSync(a).isFile(); } catch { return false; } })())) { o.status = a; statusPending = false; continue; }
+      if (statusPending && o.status === true && o._[0] === 'exec' && (a === '' || /[\\/]/.test(a) || /\.json$/i.test(a) || (() => { try { return require('node:fs').statSync(a).isFile(); } catch { return false; } })())) { o.status = a || true; statusPending = false; continue; }
       o._.push(a);
+      // Keep the proxy CLI's own flags and the child's literal -- boundary.
+      if (o._.length === 1 && a === 'proxy') { o._.push(...argv.slice(i + 1)); break; }
       if (o._.length === 1 && !COMMAND_NAMES.includes(a)) promptTail = true; // a prompt, not a subcommand
       else if (o._[0] === 'resume' && o._.length === 2) promptTail = true; // the ID is in; the rest is the prompt
       else if (o._[0] === 'exec' && o._.length === 2) promptTail = true; // the first prompt word is in
@@ -469,6 +501,17 @@ function nodeWaitMs(env = process.env) {
   if (!/^\d+$/.test(raw)) return 10 * 60 * 1000;
   return Math.min(Number(raw), 60 * 60 * 1000);
 }
+// A conversation started on a local model (/model, src/providers.js) continues on that model:
+// sent to Muse, its id would name a chat Muse never saw. Its provider gone from providers.json,
+// it cannot continue anywhere, and says so instead of starting on Muse.
+function providerForSession(session) {
+  if (!session?.provider) return null;
+  const p = require('../src/providers').get(session.provider);
+  // An engine conversation (src/engines: Codex, Claude, agy) continues on that engine.
+  if (p && p.engine) return p;
+  if (!p || p.kind !== 'openai') throw new Error(t('この会話のモデル（{id}）が providers.json にありません。', {id: session.provider}));
+  return p;
+}
 // sessionOrigin: the origin mark for a conversation this connection creates
 // (exec passes 'exec'; a resumed conversation keeps the mark it already has).
 async function connect(o, log, {waitForNodeMs = 0, sessionOrigin = null} = {}) {
@@ -481,7 +524,7 @@ async function connect(o, log, {waitForNodeMs = 0, sessionOrigin = null} = {}) {
   // over to the pool's next ready account instead of failing the whole run. A network failure
   // is not an account problem and is never failed over.
   let client = null;
-  const tried = new Set();
+  const tried = new Set(), relogged = new Set();
   while (!client) {
     const {web, auth, files, account} = chosen;
     if (!web.jar.length) throw new Error(t('まず `muser login` で muse.ai にログインしてください。'));
@@ -493,6 +536,17 @@ async function connect(o, log, {waitForNodeMs = 0, sessionOrigin = null} = {}) {
     try { client = await require('../src/session').connectChat(web, {file: files.session}); }
     catch (e) {
       if ((await probe(web.jar, files.web).catch(() => 'error')) === 'waiting') {
+        // The muse.ai login lasts 30 days: take it again with this account's Edge profile,
+        // headless and without a window (src/login.js silentLogin), before giving the account up.
+        if (!relogged.has(account.id) && files.browser) {
+          relogged.add(account.id);
+          const r = await require('../src/login').silentLogin({profile: files.browser, jarFile: files.web, log}).catch(() => null);
+          if (r?.ok) {
+            web.jar.splice(0, web.jar.length, ...require('../src/web').loadJar(files.web));
+            log(t('muse.ai のログインを取り直しました。'));
+            continue;
+          }
+        }
         tried.add(account.id);
         const next = await pool.makePool().next(tried).catch(() => null);
         // A conversation asked for by id (--session / -c) lives on this account's Muse only:
@@ -522,7 +576,7 @@ async function connect(o, log, {waitForNodeMs = 0, sessionOrigin = null} = {}) {
     mcp.index();
     const {Agent} = require('../src/agent');
     const cwd = sessionFolder(session, o), remembered = require('../src/permissions').load(cwd);
-    agent = new Agent({client, auth, cwd, mode: o.mode || remembered.mode || require('../src/settings').defaultMode(), modeExplicit: !!o.mode, allowAlways: remembered.allow, web, session, mcp, focusEnabled: !o.noFocus && require('../src/settings').switchValue('focus'), agentLimits: {maxAgents: o.maxAgents, maxAgentsTotal: o.maxAgentsTotal}, accountId: account.id, accountLabel: pool.multi() ? account.label : null, accountFiles: files, accountPool: pool.makePool(), sessionOrigin});
+    agent = new Agent({client, auth, cwd, mode: o.mode || remembered.mode || require('../src/settings').defaultMode(), modeExplicit: !!o.mode, allowAlways: remembered.allow, web, session, mcp, focusEnabled: !o.noFocus && require('../src/settings').switchValue('focus'), agentLimits: {maxAgents: o.maxAgents, maxAgentsTotal: o.maxAgentsTotal}, accountId: account.id, accountLabel: pool.multi() ? account.label : null, accountFiles: files, accountPool: pool.makePool(), sessionOrigin, provider: providerForSession(session)});
   } catch (e) {
     try { await mcp.close(); } catch {}
     try { client.disconnect(false); } catch {}
@@ -536,7 +590,8 @@ async function connect(o, log, {waitForNodeMs = 0, sessionOrigin = null} = {}) {
   let museName = 'Muse';
   try {
     const identity = client.request('GET', '/identity').catch(() => null);
-    await Promise.all([subscribed.then(() => { agent.subscribed = true; }), agent.connectDevice()]);
+    // A conversation on a local model (/model) runs its turns on this PC: no device for Muse.
+    await Promise.all([subscribed.then(() => { agent.subscribed = true; }), agent.local ? null : agent.connectDevice()]);
     const r = await identity;
     if (typeof r?.name === 'string' && r.name.trim()) museName = r.name.trim().slice(0, 40);
   } catch (e) { try { await agent.closeGracefully(); } catch {} throw e; }
@@ -544,13 +599,15 @@ async function connect(o, log, {waitForNodeMs = 0, sessionOrigin = null} = {}) {
   // and finished turns. Recording is wrapped so it can never break a session.
   try {
     const usage = require('../src/usage');
-    agent.on('tool-end', () => { try { usage.record({toolCalls: 1}); } catch {} });
-    agent.on('agent-tool', () => { try { usage.record({toolCalls: 1}); } catch {} });
+    agent.on('tool-end', () => { try { if (!agent.local) usage.recordDeferred({toolCalls: 1}); } catch {} });
+    agent.on('agent-tool', () => { try { if (!agent.local) usage.recordDeferred({toolCalls: 1}); } catch {} });
     // Real tokens come from turn-usage, one record per Muse reply (main and
     // parallel alike): turn-end carries the user turn's summed usage for
     // display, and recording it too would count every reply twice over.
     agent.on('turn-usage', e => { try { if (e?.usage) usage.record({usage: e.usage}); } catch {} });
-    agent.on('turn-end', e => { try { if (e && e.ok) usage.record({turns: 1, outText: e.text || ''}); } catch {} });
+    // The user's own model, same once-per-reply rule, tallied apart from Muse.
+    agent.on('provider-usage', e => { try { if (e?.provider && e?.usage) usage.record({providerUsage: {...e.provider, ...e.usage}}); } catch {} });
+    agent.on('turn-end', e => { try { if (e && e.ok && !agent.local) usage.record({turns: 1, outText: e.text || ''}); } catch {} });
     // What was sent was never recorded: /usage showed "in 0" and too few tokens.
     // The text itself is recorded when the event carries it (audit #246): the token
     // estimate in usage.estTokens is language-aware, a bare character count is not.
@@ -609,22 +666,35 @@ async function prepare(o, overrides = {}) {
   // Same assembly window as connect() (deep c3 #1): a throw from mcp.start() or
   // the Agent constructor leaked the started MCP children, as no Agent owned them.
   let agent;
+  // The MCP servers start behind the open (~1.5 s, each its own process): a chat is shown
+  // without them. Their tools are registered with the device, so the device link waits for
+  // this (Agent#connectDevice awaits agent.mcpReady).
+  let mcpStart = null;
   try {
-    if (Object.values(mcp.config.mcpServers || {}).some(s => s.enabled)) await mcp.start(); // its tools are registered with the device
-    mcp.index();
+    if (Object.values(mcp.config.mcpServers || {}).some(s => s.enabled)) mcpStart = mcp.start();
+    else mcp.index();
     const {Agent} = require('../src/agent');
     const cwd = sessionFolder(session, oo), remembered = require('../src/permissions').load(cwd);
-    agent = new Agent({client, auth, cwd, mode: oo.mode || remembered.mode || require('../src/settings').defaultMode(), modeExplicit: !!oo.mode, allowAlways: remembered.allow, web, session, mcp, focusEnabled: !oo.noFocus && require('../src/settings').switchValue('focus'), agentLimits: {maxAgents: oo.maxAgents, maxAgentsTotal: oo.maxAgentsTotal}, accountId: account.id, accountLabel: pool.multi() ? account.label : null, accountFiles: files, accountPool: pool.makePool()});
-  } catch (e) { try { await mcp.close(); } catch {} throw e; }
+    agent = new Agent({client, auth, cwd, mode: oo.mode || remembered.mode || require('../src/settings').defaultMode(), modeExplicit: !!oo.mode, allowAlways: remembered.allow, web, session, mcp, focusEnabled: !oo.noFocus && require('../src/settings').switchValue('focus'), agentLimits: {maxAgents: oo.maxAgents, maxAgentsTotal: oo.maxAgentsTotal}, accountId: account.id, accountLabel: pool.multi() ? account.label : null, accountFiles: files, accountPool: pool.makePool(), provider: providerForSession(session)});
+  } catch (e) { try { await mcpStart; } catch {} try { await mcp.close(); } catch {} throw e; }
+  if (mcpStart) {
+    agent.mcpReady = mcpStart.then(() => {
+      // Closed while its servers were starting: they are let go again, not left running.
+      if (agent.closed) { try { mcp.close(); } catch {} return; }
+      mcp.index();
+    }, () => { try { mcp.index(); } catch {} });
+  }
   try {
     const usage = require('../src/usage');
-    agent.on('tool-end', () => { try { usage.record({toolCalls: 1}); } catch {} });
-    agent.on('agent-tool', () => { try { usage.record({toolCalls: 1}); } catch {} });
+    agent.on('tool-end', () => { try { if (!agent.local) usage.recordDeferred({toolCalls: 1}); } catch {} });
+    agent.on('agent-tool', () => { try { if (!agent.local) usage.recordDeferred({toolCalls: 1}); } catch {} });
     // Real tokens come from turn-usage, one record per Muse reply (main and
     // parallel alike): turn-end carries the user turn's summed usage for
     // display, and recording it too would count every reply twice over.
     agent.on('turn-usage', e => { try { if (e?.usage) usage.record({usage: e.usage}); } catch {} });
-    agent.on('turn-end', e => { try { if (e && e.ok) usage.record({turns: 1, outText: e.text || ''}); } catch {} });
+    // The user's own model, same once-per-reply rule, tallied apart from Muse.
+    agent.on('provider-usage', e => { try { if (e?.provider && e?.usage) usage.record({providerUsage: {...e.provider, ...e.usage}}); } catch {} });
+    agent.on('turn-end', e => { try { if (e && e.ok && !agent.local) usage.record({turns: 1, outText: e.text || ''}); } catch {} });
     // What was sent was never recorded: /usage showed "in 0" and too few tokens.
     // The text itself is recorded when the event carries it (audit #246): the token
     // estimate in usage.estTokens is language-aware, a bare character count is not.
@@ -638,12 +708,19 @@ async function prepare(o, overrides = {}) {
 // and device registration. Other accounts' logins are never touched here.
 // The default account is not changed here, not even by `muser login --account X` or `muser account add`:
 // it stays the first account unless `muser account use` says otherwise.
+// When onboard() last found an account's login and device registration in order, in this
+// process. A Server opening one chat after another (each open used to wait ~1.2 s on the
+// device probe below) does not ask again within ONBOARD_FRESH_MS; connecting still catches a
+// login that lapsed meanwhile (loginExpired), as it always has.
+const onboardChecked = new Map();
+const ONBOARD_FRESH_MS = 60 * 60 * 1000;
 async function onboard({forceLogin = false, forceDevice = false, accountId} = {}) {
   const {createWeb, loadJar} = require('../src/web');
   const {createAuth, pcLogin} = require('../src/pc-login');
   const accounts = require('../src/accounts');
   const account = (accountId && accounts.get(accountId)) || accounts.get(accounts.activeId()) || accounts.list()[0];
   const files = accounts.filesFor(account.id);
+  if (!forceLogin && !forceDevice && Date.now() - (onboardChecked.get(account.id) || 0) < ONBOARD_FRESH_MS) return;
   // No login probe here (two muse.ai requests incl. a token refresh): connecting refreshes the
   // credentials anyway, and an expired login is caught there (loginExpired) and handled then.
   require('../src/secure-store').preload([files.web, files.device, files.session]); // one PowerShell start for all three
@@ -658,24 +735,41 @@ async function onboard({forceLogin = false, forceDevice = false, accountId} = {}
   // those cases when it runs, so probe the pair the way it does — once, before
   // the screens — and let needDevice report it broken. (A network error is NOT
   // a broken pair: it falls through as registered, as before.)
-  let deviceBroken = false;
+  // Before a login, the probe runs on the old (often lapsed) website login, so its 401
+  // says nothing about the device: on 2026-12-04 `muser login --account 3` with a lapsed
+  // login announced "ログインと端末の登録をやり直します", then pcLogin found the pair alive
+  // ("この PC は登録済みです。") and the screen still said "登録しました". With a login
+  // ahead, a failed probe only asks pcLogin to check the pair after the login (deviceCheck).
+  let deviceBroken = false, deviceCheck = false;
   if (!forceDevice && loadJar(files.web).length) {
     const probeAuth = createAuth(createWeb(loadJar(files.web), {file: files.web}), {file: files.device});
     if (probeAuth.snapshot().phase === 'authenticated') {
-      try { await probeAuth.vm(); } catch (e) { if (e.deviceMismatch || e.deadDevice || e.status === 401) deviceBroken = true; }
+      try { await probeAuth.vm(); } catch (e) { if (e.deviceMismatch || e.deadDevice || e.status === 401) { if (needLogin) deviceCheck = true; else deviceBroken = true; } }
     }
   }
-  const needDevice = () => forceDevice || deviceBroken || createAuth(createWeb(loadJar(files.web), {file: files.web}), {file: files.device}).snapshot().phase !== 'authenticated';
+  const needDevice = () => forceDevice || deviceBroken || deviceCheck || createAuth(createWeb(loadJar(files.web), {file: files.web}), {file: files.device}).snapshot().phase !== 'authenticated';
   // Set up before on this PC (a saved SDK token, or a pair that just proved broken): the
   // screen says it is redoing the setup, not greeting a first run (Discord report, 2026-11-06:
   // "アプデしてるのに始めましてはおかしい").
   let again = deviceBroken;
   try { again = again || createAuth(createWeb(loadJar(files.web), {file: files.web}), {file: files.device}).snapshot().hasSdkToken; } catch {}
   await require('../src/tui/onboard').onboard({
-    needLogin, needDevice, again,
-    login: progress => require('../src/login').login({log: s => progress(s.trim().replace(/^…\s*/, '')), profile: files.browser, jarFile: files.web}),
-    register: ui => pcLogin(createWeb(loadJar(files.web), {file: files.web}), ui, {file: files.device}),
+    needLogin, needDevice, again, deviceCheckOnly: () => deviceCheck && !forceDevice && !deviceBroken,
+    login: async progress => {
+      // A windowless (direct) account has no Edge profile: its re-login is the
+      // emailed-code flow again, not the Edge window (which would create a
+      // profile and could land on a different Meta account).
+      if (!require('node:fs').existsSync(files.browser)) {
+        const {clackUi} = require('../src/tui/onboard');
+        const contact = require('../src/pc-login').savedContact(require('../src/secure-store'), files.contact) || undefined;
+        return require('../src/direct-login').directLogin({ui: clackUi(), log: s => progress(s), jarFile: files.web, contact});
+      }
+      return require('../src/login').login({log: s => progress(s.trim().replace(/^…\s*/, '')), profile: files.browser, jarFile: files.web});
+    },
+    // keepWebLogin: the registration's code login was seen to drop the web login (2026-12-11).
+    register: async ui => { const auth = await pcLogin(createWeb(loadJar(files.web), {file: files.web}), ui, {file: files.device, profile: files.browser}); await require('../src/login').keepWebLogin(files, {ui}); return auth; }, 
   });
+  onboardChecked.set(account.id, Date.now());
 }
 // The account a window will start on when that is already decided before the pool runs: a
 // --account flag, else a resumed session's own account. Onboarding checked only the default
@@ -728,20 +822,28 @@ async function serveSetupDeps(o) {
   // yet dead, or minted for another muse.ai user, counts as needing
   // registration; a network error does not.
   let deviceBroken = false;
-  if (loadJar(files.web).length) {
-    const probeAuth = createAuth(createWeb(loadJar(files.web), {file: files.web}), {file: files.device});
-    if (probeAuth.snapshot().phase === 'authenticated') {
-      try { await probeAuth.vm(); } catch (e) { if (e.deviceMismatch || e.deadDevice || e.status === 401) deviceBroken = true; }
+  // A login or device file this Windows user cannot read (code 'store-unreadable') must not stop
+  // the server before it opens: the setup then reports it, and the window offers to set the file
+  // aside (SetupFlow.fix) and sign in again, instead of the server never answering.
+  const unreadable = e => e && e.code === 'store-unreadable';
+  try {
+    if (loadJar(files.web).length) {
+      const probeAuth = createAuth(createWeb(loadJar(files.web), {file: files.web}), {file: files.device});
+      if (probeAuth.snapshot().phase === 'authenticated') {
+        try { await probeAuth.vm(); } catch (e) { if (e.deviceMismatch || e.deadDevice || e.status === 401) deviceBroken = true; }
+      }
     }
-  }
+  } catch (e) { if (!unreadable(e)) throw e; }
   const needDevice = () => deviceBroken || createAuth(createWeb(loadJar(files.web), {file: files.web}), {file: files.device}).snapshot().phase !== 'authenticated';
   const needs = async () => ({login: !loadJar(files.web).length, device: needDevice()});
-  const first = await needs();
+  let first;
+  try { first = await needs(); } catch (e) { if (!unreadable(e)) throw e; first = {login: true, device: true}; }
   if (!first.login && !first.device) return null;
   return {
     needs,
     login: (progress, signal) => require('../src/login').login({log: s => progress(s.trim().replace(/^…\s*/, '')), profile: files.browser, jarFile: files.web, signal}),
-    register: ui => pcLogin(createWeb(loadJar(files.web), {file: files.web}), ui, {file: files.device}),
+    // keepWebLogin: the registration's code login was seen to drop the web login (2026-12-11).
+    register: async ui => { const auth = await pcLogin(createWeb(loadJar(files.web), {file: files.web}), ui, {file: files.device, profile: files.browser}); await require('../src/login').keepWebLogin(files); return auth; },
   };
 }
 
@@ -759,7 +861,13 @@ async function interactive(o, initial, opts = {}) {
   // screen was owned it would be cleared away unseen (see serverFirst below).
   if (opts.notice) process.stdout.write('\n  ' + c.dim(opts.notice));
   // The fullscreen screen (the default) loads no Ink/React; the classic one does.
-  const view = import(require('../src/settings').switchValue('fullscreen') ? '../src/ui/fs/run.mjs' : '../src/ui/view.mjs');
+  // For the classic Ink screen, load React/Ink with NODE_ENV=production (if unset)
+  // and restore immediately so child commands keep the user's environment.
+  const useFs = require('../src/settings').switchValue('fullscreen');
+  const prevNodeEnv = !useFs && process.env.NODE_ENV === undefined ? undefined : false;
+  if (prevNodeEnv === undefined) process.env.NODE_ENV = 'production';
+  const view = import(useFs ? '../src/ui/fs/run.mjs' : '../src/ui/view.mjs')
+    .finally(() => { if (prevNodeEnv === undefined) delete process.env.NODE_ENV; });
   view.catch(() => {});
   // First run only: ask for the UI language before the onboarding screens.
   if (i18n.chosen() === null) await require('../src/tui/onboard').askLanguage();
@@ -802,7 +910,7 @@ async function interactive(o, initial, opts = {}) {
 // The client window itself: attach a conversation on a server that is known
 // to be live and answering, and run the TUI against it. Shared by the strict
 // --client entry and by the server-first default below.
-async function runClientWindow(o, initial, info, resolvedSessionId, serverVersion, restartedFrom) {
+async function runClientWindow(o, initial, info, resolvedSessionId, serverVersion, restartedFrom, serviceNote) {
   const discovery = require('../src/server/discovery');
   let sessionId;
   // serverfirst-debug B13: the server-first entry resolves the requested
@@ -814,6 +922,14 @@ async function runClientWindow(o, initial, info, resolvedSessionId, serverVersio
   // The agent limits and Focus flag travel with the attach (first audit #32);
   // discovery forwards them and the sessions host now applies them to the
   // conversation it builds (see prepare()'s overrides).
+  // Start ESM UI module loads in parallel with server attach IPC (saves ~85ms serialized startup).
+  const rcModP = import('../src/ui/remote-controller.mjs');
+  const useFsC = require('../src/settings').switchValue('fullscreen');
+  const prevNodeEnvC = !useFsC && process.env.NODE_ENV === undefined ? undefined : false;
+  if (prevNodeEnvC === undefined) process.env.NODE_ENV = 'production';
+  const viewModP = import(useFsC ? '../src/ui/fs/run.mjs' : '../src/ui/view.mjs')
+    .finally(() => { if (prevNodeEnvC === undefined) delete process.env.NODE_ENV; });
+  rcModP.catch(() => {}); viewModP.catch(() => {});
   const opened = await discovery.attachSession(info, {cwd: o.cwd, account: o.account, mode: o.mode, sessionId, maxAgents: o.maxAgents, maxAgentsTotal: o.maxAgentsTotal, noFocus: o.noFocus});
   // serverfirst-debug B3: everything after the attach can still fail
   // (the view failing to load, the controller failing to start), and the
@@ -834,8 +950,7 @@ async function runClientWindow(o, initial, info, resolvedSessionId, serverVersio
   if (opened.attachApplied === false) process.stdout.write('\n  ' + c.dim(t('すでに開いている会話のため、指定した上限や Focus の設定は反映されませんでした')));
   const {createClient} = require('../src/server/client');
   const client = createClient(info);
-  const {RemoteController} = await import('../src/ui/remote-controller.mjs');
-  const {run} = await import(require('../src/settings').switchValue('fullscreen') ? '../src/ui/fs/run.mjs' : '../src/ui/view.mjs');
+  const [{RemoteController}, {run}] = await Promise.all([rcModP, viewModP]);
   let ctrl;
   const onExit = () => {
     try { ctrl?.stop(); } catch {}
@@ -848,7 +963,7 @@ async function runClientWindow(o, initial, info, resolvedSessionId, serverVersio
     // /reload in client mode restarts the CLIENT on the same conversation;
     // the server (and its code) is untouched by design.
     const args = [__filename, '--client'];
-    args.push('--session', opened.id);
+    args.push('--session', ctrl?.sessionId || opened.id);
     // serverfirst-debug B8: carry the LIVE account/mode — the
     // controller's agent mirror tracks both from snapshots and from
     // /mode — not the startup flags, which /reload used to silently
@@ -864,14 +979,28 @@ async function runClientWindow(o, initial, info, resolvedSessionId, serverVersio
     require('node:child_process').spawn(process.execPath, args, {stdio: 'inherit'}).unref();
     setTimeout(() => process.exit(0), 50);
   };
-  ctrl = new RemoteController({client, sessionId: opened.id, version: VERSION, onExit, onReload});
+  // After a Server restart (`muser server stop`, a crash, an update) the window follows the
+  // new Server: the same conversation opened there again, or — when the old Server never
+  // saved it — a new one in the same folder with the live account and mode.
+  const reattach = async id => {
+    const now = discovery.readServer();
+    if (!now) return null;
+    const attach = {cwd: o.cwd, account: ctrl?.agent?.accountId ?? o.account, mode: ctrl?.agent?.mode ?? o.mode, maxAgents: o.maxAgents, maxAgentsTotal: o.maxAgentsTotal, noFocus: o.noFocus};
+    try { return (await discovery.attachSession(now, {...attach, sessionId: id}))?.id || null; }
+    catch (e) {
+      if (e?.status !== 404 && !/not found/i.test(String(e?.message))) return null;
+      try { return (await discovery.attachSession(now, attach))?.id || null; } catch { return null; }
+    }
+  };
+  ctrl = new RemoteController({client, sessionId: opened.id, version: VERSION, onExit, onReload, reattach});
   await ctrl.start();
   // An updated muser on a resident Server still running the previous build:
   // the conversation runs on the Server's code, so this update's fixes do
   // not apply until it restarts. Said once, at the top of the window.
   if (restartedFrom) ctrl.pinNote([t('Muser Server を {old} から {new} に起動し直しました。', {old: restartedFrom || '?', new: VERSION})]);
+  if (serviceNote) ctrl.pinNote([serviceNote]);
   else if (require('../src/server/ensure-server').olderServer(serverVersion, VERSION)) {
-    ctrl.pinNote([t('Muser Server は {old} のまま動いています（この muser は {new}）。`muser server stop` のあと開き直すと、新しい版になります。', {old: serverVersion, new: VERSION})]);
+    ctrl.pinNote([t('Muser Server は {old} のまま動いています（この muser は {new}）。すべての作業が終わったら `muser server restart` を試し、表示される案内に従ってください。', {old: serverVersion, new: VERSION})]);
   }
   run({remoteCtrl: ctrl, version: VERSION, initial});
   } catch (e) {
@@ -949,6 +1078,16 @@ async function serverFirstInteractive(o, initial) {
   // An idle resident Server left over from before an update is restarted on the
   // current build (a busy one is kept; the window then says it is older).
   let restartedFrom = null;
+  // The server answering is the service-mode one (the pre-sign-in server, running as another
+  // Windows account: agy, PATH and this user's logins are not there). Idle → it hands over now and
+  // this user's own server is started; busy → a hidden `muser serve` waits for it to finish.
+  let serviceNote = null;
+  if (ensured.status === 'ready' && ensured.live?.service && process.env.MUSER_SERVICE !== '1') {
+    const service = require('../src/server/service');
+    const h = await service.handOverNow(ensured.info, ensured.live).catch(() => ({handedOver: false}));
+    if (h.handedOver) ensured = await ensureServer({lockFile: discovery.serverFile() + '.spawnlock'}).catch(() => ({status: 'failed', reason: 'unreachable'}));
+    else if (h.reason === 'busy') { try { service.handOverInBackground(); } catch {} serviceNote = t('いまの Muser Server はサインイン前用（サービスモード）で、別の Windows アカウントで動いています。作業中の会話が終わったら、あなたの Muser Server に引き継ぎます。'); }
+  }
   if ((ensured.status === 'ready' || ensured.status === 'protocol') && ensured.live) {
     const {stopOlderServer} = require('../src/server/ensure-server');
     const r = await stopOlderServer({info: ensured.info, live: ensured.live, ownVersion: VERSION, request: discovery.request, probe: discovery.probeServer}).catch(() => ({restarted: false}));
@@ -988,7 +1127,7 @@ async function serverFirstInteractive(o, initial) {
       // user as itself instead of being retried as a server failure.
       const resolvedSessionId = (o.resume || o.continue) ? sessionFromFlags(o)?.id : undefined;
       for (;;) {
-        try { return await runClientWindow(o, initial, ensured.info, resolvedSessionId, ensured.live?.version, restartedFrom); }
+        try { return await runClientWindow(o, initial, ensured.info, resolvedSessionId, ensured.live?.version, restartedFrom, serviceNote); }
         catch (e) {
           const msg = String(e?.message || e);
           const notEnabled = e?.status === 501 || /session hosting is not enabled/.test(msg);
@@ -1294,6 +1433,13 @@ async function serve(o) {
   // but nobody can answer a prompt there, so it counts as no terminal.
   const terminal = !!(process.stdin.isTTY && process.stdout.isTTY) && process.env.MUSER_BACKGROUND !== '1';
   if (i18n.chosen() === null && terminal) await require('../src/tui/onboard').askLanguage();
+  // Service mode is the server BEFORE sign-in. Started while the profile's user is already signed
+  // in (2026-12-11: the boot task came up 13 minutes after sign-in), it leaves the place to the
+  // user's own server instead of running every window as the service account.
+  if (process.env.MUSER_SERVICE === '1' && !o.demo && o.port == null && require('../src/server/service').userSignedIn() === true) {
+    console.log(t('利用者がサインインしているので、サービスモードの Muser Server は起動しません。'));
+    return;
+  }
   const {Controller} = await import('../src/ui/controller.mjs');
   const {GuiServer} = require('../src/gui-server');
   // --demo: the GUI's look with nothing real behind it — the scripted DemoAgent of `muser demo`,
@@ -1323,7 +1469,19 @@ async function serve(o) {
   const discovery = require('../src/server/discovery');
   if (o.port == null) {
     const info = discovery.readServer();
-    const live = info && await discovery.probeServer(info);
+    let live = info && await discovery.probeServer(info);
+    // Service mode (src/server/service.js): the server running is the pre-sign-in one. Ask it to
+    // hand over and start this user's own once it has gone.
+    if (live && live.service && process.env.MUSER_SERVICE !== '1') {
+      // One waiter at a time: a window that found the service server busy may have started one.
+      const service = require('../src/server/service');
+      const unlock = service.lockHandover();
+      if (!unlock) { console.log(t('サービスモードの Muser Server からの引き継ぎは、別の muser がすでに待っています。')); return; }
+      try {
+        console.log(t('サインイン前から動いていた Muser Server（サービスモード）から引き継ぎます。作業中の会話が終わるのを待っています…'));
+        if (await service.takeOver(info, live)) live = null;
+      } finally { unlock(); }
+    }
     if (live) {
       // The same protocol gate as --client (recovery scan): attaching to an
       // incompatible resident server failed obscurely mid-session instead.
@@ -1446,7 +1604,7 @@ async function serve(o) {
   }});
   // The server's open conversations share the node-slot cap (/settings 'maxNodeSlots'), so
   // every open conversation has a node slot of its own to register.
-  host = new SessionsHost({maxOpen: require('../src/settings').numberValue('maxNodeSlots'), holders: id => require('../src/session-holders').localHolders(id), create: async ({cwd, account, mode, session, maxAgents, maxAgentsTotal, focusEnabled, noFocus}) => {
+  host = new SessionsHost({maxOpen: require('../src/settings').numberValue('maxNodeSlots'), holders: (id, opts) => require('../src/session-holders').localHolders(id, opts), create: async ({cwd, account, mode, session, maxAgents, maxAgentsTotal, focusEnabled, noFocus}) => {
     // A conversation opened through the API onboards its own account first (its
     // login window opens if that account's login lapsed), like a window would.
     let accountId;
@@ -1508,9 +1666,43 @@ async function serve(o) {
 // `muser server`: serve under its resident name, plus status / stop / autostart.
 // status and stop talk to the running server through its discovery file; neither
 // prints the token.
+// `muser service install|uninstall|status` (src/server/service.js): opt-in service mode, the
+// Muser Server before anyone signs in to Windows. install and uninstall ask for UAC once.
+async function serviceCommand(rest, o) {
+  const service = require('../src/server/service');
+  if (rest.includes('--dry-run')) o.dryRun = true;
+  rest = rest.filter(w => w !== '--dry-run');
+  const sub = rest[0];
+  if (rest.length > 1) throw new Error(t('余分な引数です: {words}。使い方: muser --help', {words: rest.slice(1).join(' ')}));
+  if (sub === 'status' || !sub) {
+    const st = await service.status();
+    return console.log(st.installed ? (st.hidden ? t('サービスモード: 入っています（タスク {task}。状態は管理者でないと見えません）', {task: st.task}) : t('サービスモード: 入っています（タスク {task}、状態 {state}）', {task: st.task, state: st.state || '?'})) :t('サービスモード: 入っていません。`muser service install` で入れられます（管理者の確認が 1 回出ます）。'));
+  }
+  if (sub === 'install') {
+    const r = await service.install({account: o.account || service.DEFAULT_ACCOUNT, dryRun: !!o.dryRun});
+    if (r.status === 'dry-run') { console.log(t('（試し）次のことをします: アカウント {account} を作る（または使い直す）・このフォルダーへの変更の許可 {profile}・起動時のタスク {task}（{script}）', {account: r.plan.account, profile: r.plan.profile, task: r.plan.task, script: r.plan.startScript})); return console.log(r.script); }
+    if (r.status !== 'installed') throw new Error(t('サービスモードを入れられませんでした: {message}', {message: r.message || r.status}));
+    return console.log(t('サービスモードを入れました（アカウント {account}、タスク {task}）。次に PC を起動したとき、サインインしなくても Muser Server が動きます。サインインすると、作業が無くなりしだいあなたの Muser Server に引き継ぎます。', {account: r.plan.account, task: r.plan.task}));
+  }
+  if (sub === 'uninstall') {
+    const r = await service.uninstall({account: o.account || service.DEFAULT_ACCOUNT});
+    if (r.status !== 'uninstalled') throw new Error(t('サービスモードを外せませんでした: {message}', {message: r.message || r.status}));
+    return console.log(t('サービスモードを外しました（タスクと、アカウントの権限・フォルダーの許可を外しました。アカウント自体は残っていて、サインインには使えません）。'));
+  }
+  throw new Error(t('「{word}」という service の操作はありません。使えるのは install / uninstall / status です', {word: sub}));
+}
+
 async function serverCommand(rest, o) {
   const sub = rest[0];
   if (!sub) { if (rest.length) throw new Error(t('余分な引数です: {words}。使い方: muser --help', {words: rest.join(' ')})); return serve(o); }
+  if (sub === 'restart') {
+    const {restartServer} = require('../src/server/restart');
+    const result = await restartServer(o);
+    process.exitCode = result.ok ? 0 : ['busy', 'unknown-state', 'changed', 'legacy-confirmation-required'].includes(result.reason) ? 2 : 1;
+    if (!o.json && result.reason === 'start-failed') console.log(result.message + ' ' + t('`muser server status` で状態を確認できます。'));
+    else console.log(o.json ? JSON.stringify(result) : result.message);
+    return;
+  }
   // status / stop take no further words, autostart exactly one (first audit #31).
   if ((sub === 'status' || sub === 'stop') && rest.length > 1) throw new Error(t('余分な引数です: {words}。使い方: muser --help', {words: rest.slice(1).join(' ')}));
   if (sub === 'autostart' && rest.length > 2) throw new Error(t('余分な引数です: {words}。使い方: muser --help', {words: rest.slice(2).join(' ')}));
@@ -1561,7 +1753,21 @@ async function serverCommand(rest, o) {
     const r = await require('../src/server/autostart').setAutostart(on === 'on', {binFile: __filename});
     return console.log(on === 'on' ? t('ログオン時に Muser Server を起動するようにしました（タスク: {task}）。', {task: r.task}) : t('ログオン時の自動起動を外しました。'));
   }
-  throw new Error(t('「{word}」という server の操作はありません。使えるのは status / stop / autostart です', {word: sub}));
+  // Login sharing for a Server that runs as a second Windows account (a service
+  // account started at boot, so muser works before anyone signs in): see the
+  // header of src/secure-store.js. Off by default.
+  if (sub === 'share-login' || sub === 'unshare-login') {
+    if (rest.length > 1) throw new Error(t('余分な引数です: {words}。使い方: muser --help', {words: rest.slice(1).join(' ')}));
+    const store = require('../src/secure-store');
+    const on = sub === 'share-login';
+    const r = store.setSharing(on);
+    console.log(on
+      ? t('ログイン情報を、この PC のほかの Windows アカウント（このフォルダーを読めるアカウント）と共有する形にしました。書き直したファイル: {changed} / そのまま: {same}', {changed: r.changed.length, same: r.unchanged.length})
+      : t('ログイン情報を、この Windows アカウントだけが読める形に戻しました。書き直したファイル: {changed} / そのまま: {same}', {changed: r.changed.length, same: r.unchanged.length}));
+    for (const f of r.failed) console.log('  ' + t('読めなかったため書き直していません: {name}（{error}）', {name: f.name, error: f.error}));
+    return;
+  }
+  throw new Error(t('「{word}」という server の操作はありません。使えるのは status / restart / stop / autostart / share-login / unshare-login です', {word: sub}));
 }
 
 // `muser status`: every open window across every server discovery can find
@@ -1587,7 +1793,29 @@ async function statusCommand(rest, o) {
     // exec --status --json gone case in execStatus(): the object goes to
     // stdout, the exit code stays 1, and nothing plain reaches stdout.
     if (o.json) return console.log(JSON.stringify({error: msg}, null, 1)); throw new Error(msg); }
-  if (hit.ambiguous) { process.exitCode = 1; const msg = t('{id} に当たるものが複数あります: {list} — もう少し長く指定してください', {id, list: hit.ambiguous.map(h => h.kind + ' ' + (h.item.pid || h.item.shortId)).join(', ')});
+  if (hit.ambiguous) {
+    process.exitCode = 1;
+    // A server PID may point to many unrelated chats. Suggest the listed
+    // ID, extending it only until the same in-memory lookup is unambiguous.
+    const byServerPid = hit.ambiguous.some(h => h.kind === 'server' && h.item.pid != null && String(h.item.pid) === id.trim());
+    const serverRef = item => {
+      if (!item.id) return item.pid ?? '?';
+      const full = String(item.id);
+      let ref = item.shortId;
+      while (status.find(all, ref)?.ambiguous) {
+        // Identical IDs cannot be distinguished by more characters.
+        if (ref.length >= full.length || ref.length >= 80) return safeName(full) + (item.pid == null ? '' : ' (pid ' + safeLine(item.pid) + ')');
+        ref = full.slice(0, ref.length + 1);
+      }
+      return safeLine(ref);
+    };
+    const list = hit.ambiguous.map(({kind, item}) => {
+      const ref = kind === 'server' ? serverRef(item) : item.pid || item.shortId;
+      return kind + ' ' + ref;
+    }).join(', ');
+    const msg = byServerPid
+      ? t('「{q}」の検索に当てはまる会話が複数あります。ID で指定してください:', {q: id}) + ' ' + list
+      : t('{id} に当たるものが複数あります: {list} — もう少し長く指定してください', {id, list});
     if (o.json) return console.log(JSON.stringify({error: msg}, null, 1)); throw new Error(msg); }
   if (o.json) return console.log(JSON.stringify(hit, null, 1));
   for (const line of status.formatDetail(hit)) console.log(line);
@@ -1757,6 +1985,10 @@ async function main() {
     // startup guard above is EPIPE-aware too) and no exit-1 override: the
     // run ends with the exit code already set, the one its status file got.
     if (isEpipeError(e)) return;
+    if (process.argv[2] === 'server' && process.argv[3] === 'restart' && process.argv.slice(4).includes('--json')) {
+      process.exitCode = 1;
+      return console.log(JSON.stringify({ok: false, reason: 'invalid-arguments', message: t('使い方: muser server restart [--json] [--confirm-legacy-idle --expect-pid PID --expect-started-at MS]')}));
+    }
     // An exec --json invocation whose parse()/main()-stage check failed gets
     // its one result line on stdout as well as the plain stderr line (wave 9).
     if (!execJsonResultSent && isExecJsonRun(process.argv.slice(2))) { sendExecJsonError((e && e.message) || String(e)); return; }
@@ -1792,12 +2024,20 @@ async function mainDispatch() {
   // MUSER_DIRECT is --direct's pair (the escape hatch back to a standalone
   // session): it steers only the interactive entry, like MUSER_CLIENT.
   if (!o.direct && /^(1|true|yes|on)$/i.test(process.env.MUSER_DIRECT || '') && envSteers) o.direct = true;
-  if (o.direct && isCommand && cmd !== 'resume') throw new Error(t('--direct は対話モード専用です（exec / serve などとは併用できません）。'));
+  // `account add|relogin --direct` reuses the spelling for the windowless
+  // login; the standalone-session meaning does not apply to account commands.
+  if (o.direct && isCommand && cmd !== 'resume' && cmd !== 'account') throw new Error(t('--direct は対話モード専用です（exec / serve などとは併用できません）。')); 
   if (o.client && o.direct) throw new Error(t('--client と --direct は併用できません。'));
   // Flags that mean something for only one command used to be silently ignored by the
   // others (`muser --json <prompt>` started interactively; audit #250). Say so instead.
   // (--port's range is checked in parse(), so it is caught for every command.)
+  const restarting = cmd === 'server' && rest[0] === 'restart';
+  if (restarting && (rest.length !== 1 || Object.keys(o).some(k => !['_', 'cwd', 'json', 'confirmLegacyIdle', 'expectPid', 'expectStartedAt'].includes(k) && o[k] !== undefined)))
+    throw new Error(t('使い方: muser server restart [--json] [--confirm-legacy-idle --expect-pid PID --expect-started-at MS]'));
   const scoped = [
+    ['--confirm-legacy-idle', o.confirmLegacyIdle && !restarting, []],
+    ['--expect-pid', o.expectPid !== undefined && !restarting, []],
+    ['--expect-started-at', o.expectStartedAt !== undefined && !restarting, []],
     // The session-shaping flags (wave 6): status / log / usage and friends used to
     // accept --mode / --cd / --max-agents / --account and silently ignore them.
     // Each row lists the commands that actually read the flag (family-level, like
@@ -1807,8 +2047,8 @@ async function mainDispatch() {
     ['--max-agents', o.maxAgents !== undefined, [undefined, 'exec', 'resume', 'serve', 'server', 'link']],
     ['--max-agents-total', o.maxAgentsTotal !== undefined, [undefined, 'exec', 'resume', 'serve', 'server', 'link']],
     ['--no-focus', !!o.noFocus, [undefined, 'exec', 'resume', 'serve', 'server', 'link']],
-    ['--account', o.account !== undefined, [undefined, 'exec', 'resume', 'serve', 'server', 'link', 'login', 'logout', 'pc-login', 'doctor', 'hunt', 'overnight']],
-    ['--json', o.json, ['exec', 'status', 'log', 'worklog', 'lore', 'crash', 'parity', 'peers', 'tell']],
+    ['--account', o.account !== undefined, [undefined, 'exec', 'resume', 'serve', 'server', 'link', 'login', 'logout', 'pc-login', 'doctor', 'hunt', 'overnight', 'service', 'proxy']],
+    ['--json', o.json && !restarting, ['exec', 'status', 'log', 'worklog', 'lore', 'crash', 'parity', 'peers', 'tell']],
     ['--clear', o.clear, ['log', 'worklog']],
     ['--all', !!o.all, ['lore']],
     ['--proof', !!o.proof, ['exec']],
@@ -1845,7 +2085,7 @@ async function mainDispatch() {
     // interactive / exec / serve paths (and the server that hosts them) only.
     ['--session', o.resume !== undefined, [undefined, 'exec', 'resume', 'serve', 'server', 'link', 'export']],
     ['--with-conversation', !!o.withConversation, ['export']],
-    ['--dry-run', !!o.dryRun, ['export']],
+    ['--dry-run', !!o.dryRun, ['export', 'service']],
     ['--window', o.window !== undefined, ['export']],
     ['--continue', !!o.continue, [undefined, 'exec', 'resume', 'serve', 'server', 'link']],
   ];
@@ -1858,6 +2098,10 @@ async function mainDispatch() {
   // `muser version` is --version spelled as a word (wave 7): it used to fall
   // through to the interactive entry and be sent to Muse as a prompt.
   if (cmd === 'version') { noExtra(); return console.log(VERSION); }
+  if (cmd === 'proxy') {
+    if (o.account !== undefined && rest.length) rest.splice(1, 0, '--account', o.account);
+    return require('../src/browser-proxy/cli').runCli(rest, 'muser proxy');
+  }
   // `muser update` likewise went to Muse as a prompt (wave 7). Updating is
   // the /update command inside a window, so say that and end — in words a
   // non-interactive caller (a script, a pipe) can act on too.
@@ -1873,6 +2117,7 @@ async function mainDispatch() {
   }
   if (cmd === 'pc-login') { noExtra(); return onboard({forceDevice: true, accountId: accountFromFlag(o)?.id}); }
   if (cmd === 'account') return accountCommand(rest, o);
+  if (cmd === 'model') return modelCommand(rest);
   if (cmd === 'agent-skill') return agentSkillCommand(rest);
   if (cmd === 'doctor') { noExtra();
     // With a broken accounts.json, resolving --account throws before doctor
@@ -1917,13 +2162,13 @@ async function mainDispatch() {
     // terminal it drew one frame and exited 0 in silence. The other
     // interactive entries refuse in words (exit 1); `demo login` is not
     // guarded here — its prompts already fail in words (wave 9).
-    if (rest[0] !== 'login' && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new Error(t('対話モードには端末が必要です。パイプやスクリプトからは `muser exec` を使ってください。'));
+    if (rest[0] !== 'login' && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new Error(t('デモには端末が必要です。パイプやリダイレクトを外し、端末で `muser demo` を実行してください。'));
     const d = await import('../src/ui/demo.mjs');
     return rest[0] === 'login' ? d.demoLogin({version: VERSION, cwd: o.cwd, mode: o.mode}) : d.demo({version: VERSION, cwd: o.cwd, mode: o.mode});
   }
   // Words after these commands were silently dropped (first audit #31): a
   // status read with prompt words ran no prompt, serve ignored its tail.
-  if (cmd === 'exec' && o.status) { noExtra(); return execStatus(o.status, o); }
+  if (cmd === 'exec' && o.status !== undefined) { noExtra(); return execStatus(o.status, o); }
   if (cmd === 'exec') return exec(o, rest.join(' '));
   // parse() consumed a `--` after `race` (before its prompt tail began), so
   // race's own parser never saw it and re-read literal flag-shaped words as
@@ -1932,6 +2177,7 @@ async function mainDispatch() {
   if (cmd === 'race') { if (o.dashDashIndex !== undefined) rest.splice(Math.max(0, o.dashDashIndex - 1), 0, '--'); return raceCommand(rest, o); }
   if (cmd === 'serve') { noExtra(); return serve(o); }
   if (cmd === 'server') return serverCommand(rest, o);
+  if (cmd === 'service') return serviceCommand(rest, o);
   if (cmd === 'status') return statusCommand(rest, o);
   if (cmd === 'peers') return peersCommand(rest, o);
   if (cmd === 'tell') return tellCommand(rest, o);
@@ -1970,7 +2216,7 @@ async function mainDispatch() {
       // push the conversations the user actually wants to resume out of
       // the list entirely. Within each group the recent() order (newest
       // first) is kept, and the cap itself is unchanged.
-      const usable = require('../src/sessions').recent().filter(s => s.turns);
+      const usable = require('../src/sessions').recent().filter(s => s.turns && !require('../src/sessions').sharedFromTerminal(s));
       const list = [...usable.filter(s => s.origin !== 'exec'), ...usable.filter(s => s.origin === 'exec')].slice(0, 20);
       // One wording for "nothing to resume" at every bin entry (fourth M24;
       // the TUI /resume side is controller.mjs's own text).
@@ -1978,11 +2224,12 @@ async function mainDispatch() {
       // The dimming goes through term.c like the rest of the UI: the raw escapes were printed
       // even into a pipe or with colours off (NO_COLOR / the color setting).
       const {c} = require('../src/tui/term');
-      // A row whose updated is missing or unparseable (a hand-edited or
-      // restored index) printed the literal text 'Invalid Date' (wave 13):
-      // it gets a no-date marker in the same column instead.
-      const when = s => { const d = s.updated === undefined || s.updated === null || s.updated === '' ? null : new Date(s.updated); return d && Number.isFinite(d.getTime()) ? d.toLocaleString(dateLocale()) : t('日付なし'); };
-      for (const s of list) console.log(s.id.slice(0, 8) + '  ' + when(s).padEnd(22) + safeLine(s.title || '') + '  ' + c.dim(safeLine(s.cwd)));
+      // A chat that belongs to a local model names it (the provider's display label;
+      // the raw id when the provider has since been removed from providers.json).
+      const providers = require('../src/providers');
+      const modelOf = s => { if (!s.provider) return ''; try { const p = providers.get(s.provider); return '  ' + (p ? providers.display(p.label, p.model) : s.provider); } catch { return '  ' + s.provider; } };
+      for (const [s, date] of datedListRows(list)) console.log(s.id.slice(0, 8) + '  ' + date + safeLine(s.title || '') + modelOf(s) + '  ' + c.dim(safeLine(s.cwd)));
+      if (usable.length > list.length) console.log(t('✂ {n} 件を省略。muser resume "検索語" でタイトル・本文を検索（1 件なら再開）', {n: usable.length - list.length}));
       return console.log('\n' + t('muser resume <ID> で再開'));
     }
     o.resume = rest[0];
@@ -2003,11 +2250,12 @@ async function mainDispatch() {
   return serverFirstInteractive(o, o._.join(' ') || undefined);
 }
 
-const COMMAND_NAMES = ['login', 'logout', 'pc-login', 'doctor', 'usage', 'demo', 'exec', 'serve', 'server', 'status', 'log', 'link', 'resume', 'help', 'account', 'agent-skill', 'export', 'lore', 'hunt', 'crash', 'parity'];
+const COMMAND_NAMES = ['login', 'logout', 'pc-login', 'doctor', 'usage', 'demo', 'exec', 'serve', 'server', 'status', 'log', 'link', 'resume', 'help', 'account', 'model', 'agent-skill', 'export', 'lore', 'hunt', 'crash', 'parity'];
 // 'race' （競争） is appended rather than folded into the literal above: while
 // sibling branches add their own subcommands to this file, each addition
 // stays a pure append and the merges do not collide.
 COMMAND_NAMES.push('race');
+COMMAND_NAMES.push('proxy');
 COMMAND_NAMES.push('overnight'); // night work (src/overnight/); pushed, not edited in, so parallel feature branches add theirs the same way without colliding
 COMMAND_NAMES.push('peers'); // tell (src/tell.js): who else is working; pushed, not folded in, for the same reason
 COMMAND_NAMES.push('tell'); // tell: send a peer a message; same append-only rule
@@ -2101,9 +2349,9 @@ function logCommand(rest, o = {}) {
     if (rows.length) {
       if (o.json) return console.log(JSON.stringify(rows.map(({file, ...r}) => r), null, 2));
       const {c} = require('../src/tui/term');
-      for (const r of rows.slice(0, 20)) {
+      for (const [r, date] of datedListRows(rows.slice(0, 20))) {
         const s = sessions.find(r.id);
-        console.log(r.id.slice(0, 8) + '  ' + new Date(r.updated).toLocaleString(dateLocale()).padEnd(22) + safeLine(s?.title || r.title || '') + '  ' + c.dim(t('ターン {turns} ・ 出来事 {events}', {turns: r.turns, events: r.events}) + (r.gaps ? '  ' + t('記録の欠け {n} 件', {n: r.gaps}) : '')));
+        console.log(r.id.slice(0, 8) + '  ' + date + safeLine(s?.title || r.title || '') + '  ' + c.dim(t('ターン {turns} ・ 出来事 {events}', {turns: r.turns, events: r.events}) + (r.gaps ? '  ' + t('記録の欠け {n} 件', {n: r.gaps}) : '')));
       }
       // The list was cut at 20 rows in silence (wave 16): say how many were
       // left out, in the detail view's truncation wording, and where the
@@ -2355,9 +2603,9 @@ function crashCommand(rest, o = {}) {
 // polling it; the exit code says running (4) / gone (5) / the run's own result.
 function execStatus(ref, o = {}) {
   const s = require('../src/exec-status');
-  const file = ref === true ? s.latest() : require('node:path').resolve(ref);
+  const file = ref === true ? s.latest({recordsOnly: true, allowBom: true}) : require('node:path').resolve(ref);
   let v;
-  try { if (!file) throw new Error('no run'); v = s.read(file); }
+  try { if (!file) throw new Error('no run'); v = s.read(file, {allowBom: true}); }
   catch {
     // --json stays JSON even when there is no run to read (fifth c2-3): a
     // polling script's most common case used to get plain text and fail to parse.
@@ -2388,14 +2636,15 @@ function execStatus(ref, o = {}) {
   else console.log(s.summary(v));
   process.exitCode = exitCode;
 }
-// `muser agent-skill [install|remove] [claude|codex]`: muser's skill for other agents (src/agent-skill.js).
+// `muser agent-skill`: muser's skill for other agents (src/agent-skill.js).
 function agentSkillCommand(rest) {
   if (rest.length > 2) throw new Error(t('余分な引数です: {words}。使い方: muser --help', {words: rest.slice(2).join(' ')}));
   const s = require('../src/agent-skill');
   const [sub = 'status', which] = rest;
-  if (!['status', 'install', 'remove'].includes(sub)) throw new Error(t('使い方: muser agent-skill [install|remove] [claude|codex]'));
-  if (which && !['claude', 'codex'].includes(which)) throw new Error(t('使い方: muser agent-skill [install|remove] [claude|codex]'));
-  const agents = which ? [which] : ['claude', 'codex'];
+  if (!['status', 'install', 'remove'].includes(sub)) throw new Error(t('使い方: muser agent-skill [status|install|remove [claude|codex]]（例: muser agent-skill status codex）'));
+  // Only omission selects both agents, not an empty argument from a script.
+  if (which !== undefined && !['claude', 'codex'].includes(which)) throw new Error(t('使い方: muser agent-skill [status|install|remove [claude|codex]]（例: muser agent-skill status codex）'));
+  const agents = which === undefined ? ['claude', 'codex'] : [which];
   const label = r => (r.agent === 'claude' ? 'Claude Code' : 'Codex') + '  ' + r.path;
   const STATE = {installed: t('登録済み'), copy: t('登録済み（コピー。install で更新）'), missing: t('未登録'), broken: t('リンク切れ（install で直ります）'), foreign: t('同じ名前の別のスキルがあります（触りません）'), 'no-agent': t('このエージェントは見つかりません')};
   const DONE = {kept: t('登録済み'), link: t('登録しました'), copy: t('登録しました（コピー）'), skipped: null, removed: t('外しました'), none: null, failed: null};
@@ -2430,6 +2679,48 @@ function brokenStoreLines(s) {
   });
 }
 
+// `muser model`: the models /model offers (src/providers.js) — Muse and the local ones from
+// providers.json, with any problem in that file. `muser model key <ID>` stores an openai-kind
+// provider's API key in the DPAPI store (read from stdin, never echoed and never written to
+// providers.json); `muser model forget <ID>` removes it.
+async function modelCommand(rest) {
+  const providers = require('../src/providers');
+  const [sub, id, ...extra] = rest;
+  if (!sub) {
+    const {choices, problems} = providers.choices();
+    for (const c of choices) console.log((c.kind === 'muse' ? '  ' : '  ') + c.label + (c.kind === 'muse' ? '' : '  (' + c.key + ' · ' + c.provider.baseURL + ' · ' + t('キー: {state}', {state: providers.apiKey(c.provider) ? t('あり') : t('なし')}) + ')'));
+    for (const p of problems) console.log(t('providers.json の問題: {list}', {list: p}));
+    console.log(t('自前のモデルは {file} に登録します', {file: providers.file()}));
+    return;
+  }
+  if ((sub !== 'key' && sub !== 'forget') || !id || extra.length) throw new Error(t('使い方: muser model（一覧） / muser model key <ID>（API キーを保存） / muser model forget <ID>'));
+  const p = providers.get(id);
+  if (!p || p.kind !== 'openai') throw new Error(t('providers.json に {id} がありません。', {id}));
+  if (sub === 'forget') { providers.removeApiKey(id); return console.log(t('{id} の API キーを消しました。', {id})); }
+  let key = '';
+  if (process.stdin.isTTY) {
+    // The key must never reach the screen, which needs raw mode: without it the
+    // terminal echoes every character typed, so refuse and ask for a pipe instead
+    // of reading the key in the open.
+    const noRaw = () => new Error(t('この端末ではキーを隠して入力できません。ファイルから標準入力で渡してください（例: type key.txt | muser model key {id}）。', {id}));
+    if (typeof process.stdin.setRawMode !== 'function') throw noRaw();
+    process.stderr.write(t('{id} の API キー（入力は表示されません）: ', {id}));
+    key = await new Promise((resolve, reject) => {
+      let buf = '';
+      const done = (v, err) => { try { process.stdin.setRawMode(false); } catch {} process.stdin.pause(); process.stdin.off('data', on); process.stderr.write('\n'); if (err) reject(err); else resolve(v); };
+      // Enter, Ctrl+D and Ctrl+Z end the input; Ctrl+C aborts (it is not an empty
+      // key); backspace edits; every other control character is ignored, never stored.
+      const on = d => { for (const ch of String(d)) { if (ch === '\r' || ch === '\n' || ch === '\u0004' || ch === '\u001a') return done(buf); if (ch === '\u0003') return done(null, new Error(t('中止しました。'))); if (ch === '\u0008' || ch === '\u007f') { buf = buf.slice(0, -1); continue; } if (ch < ' ' || ch === '\u007f') continue; buf += ch; } };
+      try { process.stdin.setRawMode(true); } catch { return done(null, noRaw()); }
+      process.stdin.on('data', on); process.stdin.resume();
+    });
+  } else key = await readStdinPrompt(STDIN_TIMEOUT_MS);
+  key = String(key || '').trim();
+  if (!key) throw new Error(t('API キーが空です。'));
+  providers.saveApiKey(id, key);
+  console.log(t('{id} の API キーを保存しました。', {id}));
+}
+
 // `muser account …`: the pool's housekeeping. No argument lists every account with its
 // login/device state and weekly use; add walks the new account through login and device
 // registration right away (that is what makes it usable by the pool).
@@ -2444,8 +2735,8 @@ async function accountCommand(rest, o) {
     if (all.length <= 1 && !accounts.hasLogin(accounts.DEFAULT_ID)) console.log(t('ログインしていません（`muser login` でログインできます）'));
     for (const s of all) {
       const broken = brokenStoreLines(s);
-      const state = broken.length ? t('壊れています') : !s.hasLogin ? t('ログインなし') : !s.device ? t('端末登録なし') : t('利用できます');
-      const use = s.plan ? t('週 {n}%', {n: s.plan.percentUsed ?? '?'}) : '';
+      const state = broken.length ? t('壊れています') : !s.hasLogin ? t('ログインなし') : s.loginExpired ? t('ログイン切れ（`muser login --account {id}`）', {id: s.id}) : !s.device ? t('端末登録なし') : t('利用できます');
+      const use = [s.plan ? t('週 {n}%', {n: s.plan.percentUsed ?? '?'}) : '', state === t('利用できます') && s.loginUntil ? t('ログインあと {n} 日', {n: Math.max(0, Math.floor((s.loginUntil - Date.now()) / 86400000))}) : ''].filter(Boolean).join('  ');
       console.log((s.id === accounts.activeId() ? '● ' : '○ ') + safeName(s.label) + '  ' + state + (use ? '  ' + use : ''));
       for (const line of broken) console.log('  ' + line);
     }
@@ -2453,8 +2744,36 @@ async function accountCommand(rest, o) {
     return;
   }
   if (sub === 'add') {
-    const label = args.join(' ').trim();
+    // --direct: windowless login by requests only (src/direct-login.js), for
+    // when the Edge window is unwanted or another tool drives the code entry.
+    // An argument shaped like an email is the contact the code goes to.
+    const direct = !!o.direct || args.includes('--direct');
+    const words = args.filter(w => w !== '--direct'); 
+    const contact = direct ? words.find(w => /^[^\s@]+@[^\s@]+$/.test(w)) : undefined;
+    const label = words.filter(w => w !== contact).join(' ').trim();
     if (!label) throw new Error(t('使い方: muser account add <名前>'));
+    if (direct) {
+      const rl = require('node:readline').createInterface({input: process.stdin, output: process.stdout});
+      const question = q => new Promise(res => { let done = false; const fin = v => { if (!done) { done = true; res(v); } }; rl.question(q, fin); rl.on('close', () => fin('')); });
+      const ui = {
+        busy: async (label2, fn) => { console.log(label2); return fn(); },
+        info: m => console.log(m),
+        confirm: async q => /^y(es)?$/i.test(String(await question(q + t('（y/N）: '))).trim()),
+        pick: async (q, items) => {
+          console.log(q);
+          items.forEach((it, i) => console.log('  ' + (i + 1) + '. ' + safeName(String(it.label ?? it.title ?? it.name ?? it))));
+          const n = Number(String(await question(t('番号: '))).trim());
+          return Number.isInteger(n) && n >= 1 && n <= items.length ? n - 1 : 0;
+        },
+        ask: async q => String(await question(q + ': ')).trim(),
+      };
+      try {
+        const r = await require('../src/account-add').addAccount(label, {ui, log: m => console.log(m), direct: true, contact});
+        console.log(t('アカウント {label} を追加しました。', {label: safeName(r.account.label)}));
+        if (r.same) console.log(t('注意: {label} は {other} と同じ muse.ai アカウントです。使用量は共通なので、別のアカウントでログインし直すか `muser account remove {id}` で消してください。', {label: safeName(r.account.label), other: safeName(r.same.label), id: r.account.id}));
+      } finally { rl.close(); }
+      return;
+    } 
     const a = accounts.add(label);
     console.log(t('アカウント {label} を追加します。', {label: safeName(a.label)}));
     // A login window closed (or timed out) left the name registered with nothing behind it, and
@@ -2475,7 +2794,68 @@ async function accountCommand(rest, o) {
     if (same) console.log(t('注意: {label} は {other} と同じ muse.ai アカウントです。使用量は共通なので、別のアカウントでログインし直すか `muser account remove {id}` で消してください。', {label: safeName(a.label), other: safeName(same.label), id: a.id}));
     return;
   }
-  if (sub === 'use') {
+  if (sub === 'relogin') {
+    // Windowless re-login for an existing account, driven over stdin: the
+    // contact (argument or remembered) gets a code, the code is read from
+    // stdin. Not the recommended path for people (that is `muser login`,
+    // which reuses the Edge profile silently); this exists so a tool that
+    // holds the mailbox can re-login an account it created, without either
+    // side reading the other's internals.
+    const direct = !!o.direct || args.includes('--direct');
+    const words = args.filter(w => w !== '--direct');
+    const contact = words.find(w => /^[^\s@]+@[^\s@]+$/.test(w));
+    const name = words.filter(w => w !== contact).join(' ').trim();
+    if (!name) throw new Error(t('使い方: muser account relogin <名前> --direct [メール]'));
+    const a = resolveAccount(name);
+    const files = accounts.filesFor(a.id);
+    if (!direct) { await onboard({forceLogin: true, accountId: a.id}); return; }
+    const rl = require('node:readline').createInterface({input: process.stdin, output: process.stdout});
+    const question = q => new Promise(res => { let done = false; const fin = v => { if (!done) { done = true; res(v); } }; rl.question(q, fin); rl.on('close', () => fin('')); });
+    const ui = {
+      busy: async (label2, fn) => { console.log(label2); return fn(); },
+      info: m => console.log(m),
+      confirm: async q => /^y(es)?$/i.test(String(await question(q + t('（y/N）: '))).trim()),
+      pick: async (q, items) => {
+        console.log(q);
+        items.forEach((it, i) => console.log('  ' + (i + 1) + '. ' + safeName(String(it.label ?? it.title ?? it.name ?? it))));
+        const n = Number(String(await question(t('番号: '))).trim());
+        return Number.isInteger(n) && n >= 1 && n <= items.length ? n - 1 : 0;
+      },
+      ask: async q => String(await question(q + ': ')).trim(),
+    };
+    try {
+      const saved = contact || require('../src/pc-login').savedContact(require('../src/secure-store'), files.contact) || undefined;
+      await require('../src/direct-login').directLogin({ui, log: m => console.log(m), jarFile: files.web, contact: saved});
+      console.log(t('アカウント {label} にログインし直しました。', {label: safeName(a.label)}));
+    } finally { rl.close(); }
+    return;
+  }
+  if (sub === 'relogin-command') {
+    // Register (or clear) the external driver muser runs when this account's web
+    // login lapses and the Edge one-tap cannot take it again. The command is
+    // stored as given; muser runs it through the shell with MUSER_ACCOUNT set.
+    const clear = args.includes('--clear');
+    const words = args.filter(w => w !== '--clear');
+    const name = words[0];
+    const command = words.slice(1).join(' ').trim();
+    if (!name || (!clear && !command)) throw new Error(t('使い方: muser account relogin-command <名前> <コマンド...>（--clear で解除）'));
+    const a = resolveAccount(name);
+    accounts.setReloginCommand(a.id, clear ? null : command);
+    return console.log(clear
+      ? t('アカウント {label} の自動再ログインを解除しました。', {label: safeName(a.label)})
+      : t('アカウント {label} の自動再ログインを設定しました。セッションが切れたら自動で呼び出します。', {label: safeName(a.label)}));
+  }
+  if (sub === 'redeem') { 
+    // Windowless invite-code entry with the account's saved web login.
+    const code = args[args.length - 1];
+    const name = args.slice(0, -1).join(' ').trim();
+    if (!name || !code || args.length < 2) throw new Error(t('使い方: muser account redeem <名前> <招待コード>'));
+    const a = resolveAccount(name);
+    const files = accounts.filesFor(a.id);
+    const r = await require('../src/invite').redeemInviteCode({jarFile: files.web, code});
+    return console.log(t('アカウント {label} で招待コードを入力しました（{status}）。', {label: safeName(a.label), status: r.status}));
+  }
+  if (sub === 'use') { 
     if (!args.join(' ').trim()) throw new Error(t('使い方: muser account use <名前>'));
     // add takes the whole rest as the label; use/remove must resolve it whole
     // too (recovery scan) — a multi-word label could never be selected, and a
