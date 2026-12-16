@@ -5,6 +5,8 @@
 [Muse](https://muse.ai) のための、ターミナルで動く**非公式**コーディングエージェントです。
 この PC を Muse の「端末」として登録し、Muse がこの PC のファイルを読み書きしたりコマンドを実行したりしながら、対話形式で作業を進めます。見た目と操作は Claude Code / Codex CLI に近づけています。
 
+💬 不具合の報告や「こんな機能がほしい」という提案は、[お気軽にIssueへ！](https://github.com/nyarurant/muser/issues/new/choose) 日本語でも英語でも大歓迎です。
+
 https://github.com/user-attachments/assets/15b00680-02a7-4f61-8841-81b0cbcafa59
 
 > **非公式です。** muser は Meta / Muse とは関係のない個人のプロジェクトです。Muse の Web 版が使っている非公開の通信方式を使っているため、Muse 側の変更でいつでも動かなくなる可能性があり、利用規約に照らしてアカウントに影響が出る可能性もゼロではありません。ご自身の判断で使ってください。

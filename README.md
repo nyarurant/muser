@@ -5,6 +5,8 @@
 An **unofficial** terminal coding agent for [Muse](https://muse.ai).
 It registers this PC as a Muse "device", so Muse can read and edit files and run commands here while you work together in a conversation. The look and feel follow Claude Code / Codex CLI.
 
+💬 Found a bug or have an idea? [Feel free to open an issue!](https://github.com/nyarurant/muser/issues/new/choose) English and Japanese are both welcome.
+
 https://github.com/user-attachments/assets/93eb5d68-4bc8-4f50-9d2e-21bcf1118a4c
 
 > **Unofficial.** muser is a personal project with no affiliation with Meta / Muse. It speaks the private protocol the Muse web app uses, so a change on Muse's side can break it at any time, and it may sit uneasily with the terms of service — use it at your own discretion.
